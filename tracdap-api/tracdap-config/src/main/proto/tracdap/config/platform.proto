@@ -54,6 +54,18 @@ message GatewayConfig {
 
   repeated RouteConfig routes = 2;
   repeated GatewayRedirect redirects = 3;
+
+  optional string hostname = 4;
+  optional GatewayTlsConfig tls = 5;
+}
+
+message GatewayTlsConfig {
+
+  string cert = 1;
+  string key = 2;
+
+  repeated string protocols = 3;
+  repeated string ciphers = 4;
 }
 
 message GatewayRedirect {

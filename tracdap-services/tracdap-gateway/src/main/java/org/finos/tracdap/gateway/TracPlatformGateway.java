@@ -17,6 +17,8 @@
 
 package org.finos.tracdap.gateway;
 
+import org.finos.tracdap.common.config.ConfigDefaults;
+import org.finos.tracdap.common.config.ConfigHelpers;
 import org.finos.tracdap.common.config.ConfigKeys;
 import org.finos.tracdap.common.config.ConfigManager;
 import org.finos.tracdap.common.exception.EStartup;
@@ -40,18 +42,30 @@ import org.finos.tracdap.gateway.routing.WebSocketsRouter;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.ChannelHandler;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.http.HttpDecoderConfig;
 import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.HttpServerKeepAliveHandler;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolConfig;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.handler.timeout.IdleStateHandler;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -100,20 +114,57 @@ public class TracPlatformGateway extends TracServiceBase {
     @Override
     protected void doStartup(Duration startupTimeout) throws InterruptedException {
 
-        short proxyPort;
+        int proxyPort;
+        boolean tlsEnabled;
+        int tlsPort = 0;
+        SslContext sslContext = null;
+        String redirectOrigin = null;
 
         try {
             log.info("Preparing gateway config...");
 
             platformConfig = configManager.loadRootConfigObject(PlatformConfig.class);
             serviceConfig = platformConfig.getServicesOrThrow(ConfigKeys.GATEWAY_SERVICE_KEY);
-            proxyPort = (short) serviceConfig.getPort();
+            proxyPort = serviceConfig.getPort();
+
+            var gatewayConfig = platformConfig.getGateway();
+            if (gatewayConfig.hasHostname() && !gatewayConfig.getHostname().isBlank()) {
+                RoutingUtils.validateGatewayHostname(gatewayConfig.getHostname());
+            }
+
+            tlsEnabled = RoutingUtils.gatewayTlsEnabled(platformConfig);
+
+            if (tlsEnabled) {
+
+                if (!gatewayConfig.hasHostname() || gatewayConfig.getHostname().isBlank()) {
+                    throw new EStartup("Gateway TLS requires [gateway.hostname] to be configured for HTTP->HTTPS redirects");
+                }
+
+                tlsPort = RoutingUtils.gatewayTlsPort(serviceConfig);
+
+                if (tlsPort <= 0 || tlsPort > 65535) {
+                    throw new EStartup(String.format("Invalid gateway TLS port [%d]", tlsPort));
+                }
+
+                if (tlsPort == proxyPort) {
+                    throw new EStartup(String.format(
+                            "Gateway HTTP port [%d] and TLS port [%d] must be different", proxyPort, tlsPort));
+                }
+
+                sslContext = GatewayTls.buildSslContext(gatewayConfig.getTls(), configManager);
+                redirectOrigin = RoutingUtils.gatewayPublicOrigin(platformConfig)
+                        .orElseThrow(() -> new EStartup("Could not determine gateway public origin for HTTP->HTTPS redirects"));
+            }
 
             connId = new AtomicInteger();
             routes = new RouteBuilder().buildRoutes(platformConfig);
             redirects = new RedirectBuilder().buildRedirects(platformConfig);
 
             log.info("Gateway config looks ok");
+        }
+        catch (EStartup e) {
+            log.error(e.getMessage(), e);
+            throw e;
         }
         catch (Exception e) {
 
@@ -124,8 +175,6 @@ public class TracPlatformGateway extends TracServiceBase {
 
         try {
 
-            log.info("Starting the gateway server on port {}...", proxyPort);
-
             // Currently HTTP and WS are supported
             var mainHandler = ProtocolHandler.create()
                     .withHttp(this::httpHandler)
@@ -133,9 +182,6 @@ public class TracPlatformGateway extends TracServiceBase {
 
             // Common framework for cross-cutting concerns
             var commonConcerns = buildCommonConcerns();
-
-            // The protocol negotiator is the top level initializer for new inbound connections
-            var protocolNegotiator = new ProtocolNegotiator(mainHandler, commonConcerns);
 
             var bossThreadCount = 1;
             var bossExecutor = NettyHelpers.eventLoopExecutor("gw-boss");
@@ -150,34 +196,27 @@ public class TracPlatformGateway extends TracServiceBase {
 
             workerGroup = NettyHelpers.nioEventLoopGroup(serviceExecutor, serviceScheduler, serviceThreadCount);
 
-            var bootstrap = new ServerBootstrap()
-                    .group(bossGroup, workerGroup)
-                    .channel(NioServerSocketChannel.class)
-                    .childHandler(protocolNegotiator)
-                    .option(ChannelOption.SO_BACKLOG, 128)
-                    .childOption(ChannelOption.SO_KEEPALIVE, true);
+            if (tlsEnabled) {
 
-            // Bind and start to accept incoming connections.
-            var bindAddress = RoutingUtils.serviceBindAddress(serviceConfig);
-            var startupFuture = bootstrap.bind(bindAddress);
+                log.info("Starting the gateway server (HTTPS on port {}, HTTP->HTTPS redirect on port {})...", tlsPort, proxyPort);
 
-            // Block until the server channel is ready - it's just easier this way!
-            // The sync call will rethrow any errors, so they can be handled before leaving the start() method
+                var finalSslContext = sslContext;
+                var protocolNegotiator = new ProtocolNegotiator(mainHandler, commonConcerns, () -> finalSslContext);
+                var httpsBindAddress = RoutingUtils.serviceBindAddress(serviceConfig, tlsPort);
+                bindServer(protocolNegotiator, httpsBindAddress, "HTTPS");
 
-            startupFuture.await();
-
-            if (startupFuture.isSuccess()) {
-
-                var socket = startupFuture.channel().localAddress();
-                log.info("Server socket open: {}", socket);
+                var httpBindAddress = RoutingUtils.serviceBindAddress(serviceConfig, proxyPort);
+                var redirectInitializer = buildHttpRedirectInitializer(redirectOrigin);
+                bindServer(redirectInitializer, httpBindAddress, "HTTP redirect");
             }
             else {
 
-                var cause = startupFuture.cause();
-                var message = "Server socket could not be opened: " + cause.getMessage();
-                log.error(message);
+                log.info("Starting the gateway server on port {}...", proxyPort);
 
-                throw new EStartup(message, cause);
+                // The protocol negotiator is the top level initializer for new inbound connections
+                var protocolNegotiator = new ProtocolNegotiator(mainHandler, commonConcerns);
+                var bindAddress = RoutingUtils.serviceBindAddress(serviceConfig);
+                bindServer(protocolNegotiator, bindAddress, "HTTP");
             }
 
             // No need to keep a reference to the server channel
@@ -200,6 +239,67 @@ public class TracPlatformGateway extends TracServiceBase {
             else
                 throw new EStartup(e.getMessage(), e);
         }
+    }
+
+    private void bindServer(ChannelHandler childHandler, InetSocketAddress bindAddress, String label) throws InterruptedException {
+
+        var bootstrap = new ServerBootstrap()
+                .group(bossGroup, workerGroup)
+                .channel(NioServerSocketChannel.class)
+                .childHandler(childHandler)
+                .option(ChannelOption.SO_BACKLOG, 128)
+                .childOption(ChannelOption.SO_KEEPALIVE, true);
+
+        // Bind and start to accept incoming connections.
+        var startupFuture = bootstrap.bind(bindAddress);
+
+        // Block until the server channel is ready - it's just easier this way!
+        startupFuture.await();
+
+        if (startupFuture.isSuccess()) {
+
+            var socket = startupFuture.channel().localAddress();
+            log.info("Server socket open ({}): {}", label, socket);
+        }
+        else {
+
+            var cause = startupFuture.cause();
+            var message = String.format("Server socket (%s) could not be opened: %s", label, cause.getMessage());
+            log.error(message);
+
+            throw new EStartup(message, cause);
+        }
+    }
+
+    private ChannelInitializer<SocketChannel> buildHttpRedirectInitializer(String redirectOrigin) {
+
+        var serviceProperties = new Properties();
+        serviceProperties.putAll(serviceConfig.getPropertiesMap());
+
+        var idleTimeout = ConfigHelpers.readInt(
+                "gateway service", serviceProperties,
+                ConfigKeys.NETWORK_IDLE_TIMEOUT,
+                ConfigDefaults.NETWORK_IDLE_TIMEOUT);
+
+        return new ChannelInitializer<>() {
+            @Override
+            protected void initChannel(SocketChannel channel) {
+                var pipeline = channel.pipeline();
+                pipeline.addLast("http_1_codec", new HttpServerCodec(new HttpDecoderConfig().setStrictLineParsing(false)));
+                pipeline.addLast("http_1_keepalive", new HttpServerKeepAliveHandler());
+                pipeline.addLast("idle_state_handler", new IdleStateHandler(idleTimeout, idleTimeout, idleTimeout, TimeUnit.SECONDS));
+                pipeline.addLast("idle_timeout_handler", new ChannelInboundHandlerAdapter() {
+                    @Override
+                    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
+                        if (evt instanceof IdleStateEvent)
+                            ctx.close();
+                        else
+                            ctx.fireUserEventTriggered(evt);
+                    }
+                });
+                pipeline.addLast("https_redirect", new HttpsRedirectHandler(redirectOrigin));
+            }
+        };
     }
 
     @Override

@@ -29,8 +29,12 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.util.Map;
+import java.util.Optional;
 
 public class RoutingUtils {
+
+    public static final int DEFAULT_HTTP_PORT = 80;
+    public static final int DEFAULT_HTTPS_PORT = 443;
 
     // This is a quick solution for routing between services based on the deployment layout
 
@@ -117,8 +121,16 @@ public class RoutingUtils {
      */
     public static InetSocketAddress serviceBindAddress(ServiceConfig serviceConfig) {
 
+        return serviceBindAddress(serviceConfig, serviceConfig.getPort());
+    }
+
+    /**
+     * Resolve the local {@link InetSocketAddress} a service should bind to for an explicit port.
+     * Falls back to a wildcard bind when {@link ConfigKeys#NETWORK_BIND_ADDRESS} is not set.
+     */
+    public static InetSocketAddress serviceBindAddress(ServiceConfig serviceConfig, int port) {
+
         var bindHost = serviceBindHost(serviceConfig);
-        var port = serviceConfig.getPort();
 
         if (bindHost != null) {
             try {
@@ -130,5 +142,83 @@ public class RoutingUtils {
         }
 
         return new InetSocketAddress(port);
+    }
+
+    /**
+     * Return true when TLS is configured on the gateway (inferred from the presence of {@code gateway.tls}).
+     */
+    public static boolean gatewayTlsEnabled(PlatformConfig platformConfig) {
+
+        return platformConfig != null
+                && platformConfig.hasGateway()
+                && platformConfig.getGateway().hasTls();
+    }
+
+    /**
+     * Resolve the gateway's TLS port, defaulting to {@value #DEFAULT_HTTPS_PORT} when unset or zero.
+     */
+    public static int gatewayTlsPort(ServiceConfig gatewayServiceConfig) {
+
+        if (gatewayServiceConfig == null || gatewayServiceConfig.getTlsPort() == 0)
+            return DEFAULT_HTTPS_PORT;
+
+        return gatewayServiceConfig.getTlsPort();
+    }
+
+    /**
+     * Validate and normalize a bare gateway hostname (DNS name or IPv4 literal, without scheme, port, or path).
+     */
+    public static String validateGatewayHostname(String rawHostname) {
+
+        if (rawHostname == null || rawHostname.isBlank())
+            throw new EConfig("Gateway hostname must not be blank");
+
+        var hostname = rawHostname.trim();
+
+        for (var i = 0; i < hostname.length(); i++) {
+            var ch = hostname.charAt(i);
+            if (Character.isWhitespace(ch) || ch == '/' || ch == ':' || ch == '?' || ch == '#' || ch == '@') {
+                throw new EConfig(String.format(
+                        "Invalid gateway hostname [%s]: must be a bare hostname or IPv4 address without scheme, port, or path",
+                        rawHostname));
+            }
+        }
+
+        return hostname;
+    }
+
+    /**
+     * Build the gateway's canonical public origin ({@code scheme://host[:port]}) when {@code gateway.hostname}
+     * is configured, omitting standard ports (80 for HTTP, 443 for HTTPS).
+     */
+    public static Optional<String> gatewayPublicOrigin(PlatformConfig platformConfig) {
+
+        if (platformConfig == null || !platformConfig.hasGateway())
+            return Optional.empty();
+
+        var gateway = platformConfig.getGateway();
+
+        if (!gateway.hasHostname() || gateway.getHostname().isBlank())
+            return Optional.empty();
+
+        var hostname = validateGatewayHostname(gateway.getHostname());
+        var gatewayService = platformConfig.getServicesMap().get(ConfigKeys.GATEWAY_SERVICE_KEY);
+
+        if (gatewayTlsEnabled(platformConfig)) {
+            var tlsPort = gatewayTlsPort(gatewayService);
+            var origin = tlsPort == DEFAULT_HTTPS_PORT
+                    ? "https://" + hostname
+                    : "https://" + hostname + ":" + tlsPort;
+            return Optional.of(origin);
+        }
+        else {
+            var httpPort = gatewayService != null && gatewayService.getPort() > 0
+                    ? gatewayService.getPort()
+                    : DEFAULT_HTTP_PORT;
+            var origin = httpPort == DEFAULT_HTTP_PORT
+                    ? "http://" + hostname
+                    : "http://" + hostname + ":" + httpPort;
+            return Optional.of(origin);
+        }
     }
 }
