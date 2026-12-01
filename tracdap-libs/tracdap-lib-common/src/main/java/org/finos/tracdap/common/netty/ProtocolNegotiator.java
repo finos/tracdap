@@ -25,6 +25,8 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.netty.handler.codec.http2.*;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.util.AsciiString;
 import io.netty.util.ReferenceCountUtil;
 
@@ -34,10 +36,12 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nonnull;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.Supplier;
 
 
 public class ProtocolNegotiator extends ChannelInitializer<SocketChannel> {
 
+    private static final String SSL_HANDLER = "ssl_handler";
     private static final String UPGRADE_HANDLER = "upgrade_handler";
     private static final String HTTP_1_INITIALIZER = "http_1_initializer";
     private static final String HTTP_1_CODEC = "http_1_codec";
@@ -54,17 +58,26 @@ public class ProtocolNegotiator extends ChannelInitializer<SocketChannel> {
 
     private final ProtocolHandler mainHandler;
     private final NettyConcern commonConcerns;
+    private final Supplier<SslContext> sslContextSupplier;
 
     private final ConnectionId connectionId = new ConnectionId();
 
     public ProtocolNegotiator(ProtocolHandler mainHandler, NettyConcern commonConcerns) {
+        this(mainHandler, commonConcerns, null);
+    }
+
+    public ProtocolNegotiator(
+            ProtocolHandler mainHandler,
+            NettyConcern commonConcerns,
+            Supplier<SslContext> sslContextSupplier) {
 
         this.h2Enabled = mainHandler.http2Supported();
-        this.h2cEnabled = mainHandler.http2Supported();
+        this.h2cEnabled = mainHandler.http2Supported() && sslContextSupplier == null;
         this.wsEnabled = mainHandler.websocketSupported();
 
         this.mainHandler = mainHandler;
         this.commonConcerns = commonConcerns;
+        this.sslContextSupplier = sslContextSupplier;
     }
 
     @Override
@@ -76,6 +89,12 @@ public class ProtocolNegotiator extends ChannelInitializer<SocketChannel> {
             log.trace("BaseProtocolNegotiator initChannel: conn = {}, {}", ConnectionId.get(channel), channel.remoteAddress());
 
         var pipeline = channel.pipeline();
+
+        if (sslContextSupplier != null) {
+            var sslContext = sslContextSupplier.get();
+            if (sslContext != null)
+                pipeline.addLast(SSL_HANDLER, sslContext.newHandler(channel.alloc()));
+        }
 
         // Disable strict CRLF enforcement (new default in Netty 4.1.135) for compatibility with Java 11 HttpClient h2c upgrades
         var httpCodec = new HttpServerCodec(new HttpDecoderConfig().setStrictLineParsing(false));
@@ -304,10 +323,10 @@ public class ProtocolNegotiator extends ChannelInitializer<SocketChannel> {
                     // Some load balancers can re-use existing connections after one or more HTTP exchanges
                     // If that happens, the upgrade handler needs to reset the channel for the new protocol
 
-                    // Remove any existing handlers apart from this one and the HTTP/2 frame codec
+                    // Remove any existing handlers apart from this one, the HTTP/2 frame codec, and any TLS handler
                     for (var handlerName : pipeline.names()) {
                         var handler = pipeline.get(handlerName);
-                        if (handler != null && handler != this && !(handler instanceof Http2FrameCodec)) {
+                        if (handler != null && handler != this && !(handler instanceof Http2FrameCodec) && !(handler instanceof SslHandler)) {
                             pipeline.remove(handler);
                         }
                     }
@@ -367,10 +386,10 @@ public class ProtocolNegotiator extends ChannelInitializer<SocketChannel> {
                     // Some load balancers can re-use existing connections after one or more HTTP exchanges
                     // If that happens, the upgrade handler needs to reset the channel for the new protocol
 
-                    // Remove any existing handlers apart from this one and the special tail handler
+                    // Remove any existing handlers apart from this one, the special tail handler, and any TLS handler
                     for (var handlerName : pipeline.names()) {
                         var handler = pipeline.get(handlerName);
-                        if (handler != null && handler != this) {
+                        if (handler != null && handler != this && !(handler instanceof SslHandler)) {
                             pipeline.remove(handler);
                         }
                     }
