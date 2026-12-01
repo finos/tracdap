@@ -27,7 +27,9 @@ import org.finos.tracdap.config.ServiceConfig;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.net.UnknownHostException;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -145,7 +147,9 @@ public class RoutingUtils {
     }
 
     /**
-     * Return true when TLS is configured on the gateway (inferred from the presence of {@code gateway.tls}).
+     * Return true when TLS is configured on the gateway itself (inferred from the presence of {@code gateway.tls}).
+     * Use {@link #gatewayPublicHttps(PlatformConfig)} when determining external scheme or cookie security, as TLS
+     * may be terminated upstream by a load balancer or reverse proxy.
      */
     public static boolean gatewayTlsEnabled(PlatformConfig platformConfig) {
 
@@ -166,59 +170,128 @@ public class RoutingUtils {
     }
 
     /**
-     * Validate and normalize a bare gateway hostname (DNS name or IPv4 literal, without scheme, port, or path).
+     * Parse, validate, and normalize a gateway public URL ({@code http(s)://host[:port]} with optional trailing slash).
+     *
+     * <p>Normalizes the scheme to lowercase, omits default ports ({@code :80} for HTTP, {@code :443} for HTTPS),
+     * and strips any trailing slash so callers can append relative paths consistently.</p>
      */
-    public static String validateGatewayHostname(String rawHostname) {
+    public static URI parseGatewayPublicUrl(String rawUrl) {
 
-        if (rawHostname == null || rawHostname.isBlank())
-            throw new EConfig("Gateway hostname must not be blank");
+        if (rawUrl == null || rawUrl.isBlank())
+            throw new EConfig("Gateway publicUrl must not be blank");
 
-        var hostname = rawHostname.trim();
+        var trimmed = rawUrl.trim();
+        final URI uri;
 
-        for (var i = 0; i < hostname.length(); i++) {
-            var ch = hostname.charAt(i);
-            if (Character.isWhitespace(ch) || ch == '/' || ch == ':' || ch == '?' || ch == '#' || ch == '@') {
-                throw new EConfig(String.format(
-                        "Invalid gateway hostname [%s]: must be a bare hostname or IPv4 address without scheme, port, or path",
-                        rawHostname));
-            }
+        try {
+            uri = URI.create(trimmed);
+        }
+        catch (IllegalArgumentException e) {
+            throw new EConfig(String.format("Invalid gateway publicUrl [%s]: %s", rawUrl, e.getMessage()), e);
         }
 
-        return hostname;
+        if (uri.getScheme() == null) {
+            throw new EConfig(String.format(
+                    "Invalid gateway publicUrl [%s]: must include http:// or https:// scheme", rawUrl));
+        }
+
+        var scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            throw new EConfig(String.format(
+                    "Invalid gateway publicUrl [%s]: scheme must be http or https", rawUrl));
+        }
+
+        if (uri.getRawUserInfo() != null) {
+            throw new EConfig(String.format(
+                    "Invalid gateway publicUrl [%s]: must not include userinfo", rawUrl));
+        }
+
+        var host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            throw new EConfig(String.format(
+                    "Invalid gateway publicUrl [%s]: missing or invalid host", rawUrl));
+        }
+
+        var rawAuthority = uri.getRawAuthority();
+        if (rawAuthority != null && rawAuthority.endsWith(":")) {
+            throw new EConfig(String.format(
+                    "Invalid gateway publicUrl [%s]: empty port after ':'", rawUrl));
+        }
+
+        var port = uri.getPort();
+        if (port != -1 && (port < 1 || port > 65535)) {
+            throw new EConfig(String.format(
+                    "Invalid gateway publicUrl [%s]: port [%d] out of range (1-65535)", rawUrl, port));
+        }
+
+        if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
+            throw new EConfig(String.format(
+                    "Invalid gateway publicUrl [%s]: must not include a query string or fragment", rawUrl));
+        }
+
+        var rawPath = uri.getRawPath();
+        if (rawPath != null && !rawPath.isEmpty() && !"/".equals(rawPath)) {
+            throw new EConfig(String.format(
+                    "Invalid gateway publicUrl [%s]: must not include a path (expected http(s)://host[:port])", rawUrl));
+        }
+
+        var defaultPort = "https".equals(scheme) ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT;
+        var normalizedPort = (port == defaultPort) ? -1 : port;
+
+        var sb = new StringBuilder();
+        sb.append(scheme).append("://").append(host);
+        if (normalizedPort != -1) {
+            sb.append(':').append(normalizedPort);
+        }
+
+        return URI.create(sb.toString());
     }
 
     /**
-     * Build the gateway's canonical public origin ({@code scheme://host[:port]}) when {@code gateway.hostname}
-     * is configured, omitting standard ports (80 for HTTP, 443 for HTTPS).
+     * Validate and normalize a gateway public URL string (scheme, host, and optional non-default port without trailing slash).
      */
-    public static Optional<String> gatewayPublicOrigin(PlatformConfig platformConfig) {
+    public static String validateGatewayPublicUrl(String rawUrl) {
+
+        return parseGatewayPublicUrl(rawUrl).toString();
+    }
+
+    /**
+     * Return the gateway's normalized public URL ({@code http(s)://host[:port]}, without trailing slash)
+     * when {@code gateway.publicUrl} is configured.
+     */
+    public static Optional<String> gatewayPublicUrl(PlatformConfig platformConfig) {
 
         if (platformConfig == null || !platformConfig.hasGateway())
             return Optional.empty();
 
         var gateway = platformConfig.getGateway();
 
-        if (!gateway.hasHostname() || gateway.getHostname().isBlank())
+        if (!gateway.hasPublicUrl() || gateway.getPublicUrl().isBlank())
             return Optional.empty();
 
-        var hostname = validateGatewayHostname(gateway.getHostname());
-        var gatewayService = platformConfig.getServicesMap().get(ConfigKeys.GATEWAY_SERVICE_KEY);
+        var uri = parseGatewayPublicUrl(gateway.getPublicUrl());
 
-        if (gatewayTlsEnabled(platformConfig)) {
-            var tlsPort = gatewayTlsPort(gatewayService);
-            var origin = tlsPort == DEFAULT_HTTPS_PORT
-                    ? "https://" + hostname
-                    : "https://" + hostname + ":" + tlsPort;
-            return Optional.of(origin);
+        if (gatewayTlsEnabled(platformConfig) && !"https".equals(uri.getScheme())) {
+            throw new EConfig(String.format(
+                    "Invalid gateway config: [gateway.publicUrl] (%s) must use https when [gateway.tls] is configured",
+                    gateway.getPublicUrl()));
         }
-        else {
-            var httpPort = gatewayService != null && gatewayService.getPort() > 0
-                    ? gatewayService.getPort()
-                    : DEFAULT_HTTP_PORT;
-            var origin = httpPort == DEFAULT_HTTP_PORT
-                    ? "http://" + hostname
-                    : "http://" + hostname + ":" + httpPort;
-            return Optional.of(origin);
-        }
+
+        return Optional.of(uri.toString());
+    }
+
+    /**
+     * Return true when the gateway is exposed to clients over HTTPS, either because {@code gateway.publicUrl} uses
+     * the {@code https} scheme (including upstream LB/proxy TLS termination) or because {@code gateway.tls} is
+     * configured directly on the gateway.
+     */
+    public static boolean gatewayPublicHttps(PlatformConfig platformConfig) {
+
+        var publicUrl = gatewayPublicUrl(platformConfig);
+
+        if (publicUrl.isPresent())
+            return publicUrl.get().startsWith("https://");
+
+        return gatewayTlsEnabled(platformConfig);
     }
 }

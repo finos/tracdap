@@ -100,54 +100,94 @@ class RoutingUtilsTest {
     }
 
     @Test
-    void gatewayPublicOrigin_httpAndHttpsStandardAndCustomPorts() {
+    void gatewayPublicUrl_normalizationAndHttpsDetection() {
 
-        var noHost = PlatformConfig.newBuilder()
+        var noUrl = PlatformConfig.newBuilder()
                 .putServices(ConfigKeys.GATEWAY_SERVICE_KEY, ServiceConfig.newBuilder().setPort(80).build())
                 .build();
-        assertEquals(Optional.empty(), RoutingUtils.gatewayPublicOrigin(noHost));
-        assertFalse(RoutingUtils.gatewayTlsEnabled(noHost));
+        assertEquals(Optional.empty(), RoutingUtils.gatewayPublicUrl(noUrl));
+        assertFalse(RoutingUtils.gatewayTlsEnabled(noUrl));
+        assertFalse(RoutingUtils.gatewayPublicHttps(noUrl));
 
         var httpDefault = PlatformConfig.newBuilder()
-                .setGateway(GatewayConfig.newBuilder().setHostname("trac.example.com"))
-                .putServices(ConfigKeys.GATEWAY_SERVICE_KEY, ServiceConfig.newBuilder().setPort(80).build())
+                .setGateway(GatewayConfig.newBuilder().setPublicUrl("http://trac.example.com:80/"))
                 .build();
-        assertEquals(Optional.of("http://trac.example.com"), RoutingUtils.gatewayPublicOrigin(httpDefault));
+        assertEquals(Optional.of("http://trac.example.com"), RoutingUtils.gatewayPublicUrl(httpDefault));
+        assertFalse(RoutingUtils.gatewayPublicHttps(httpDefault));
 
         var httpCustom = PlatformConfig.newBuilder()
-                .setGateway(GatewayConfig.newBuilder().setHostname("trac.example.com"))
-                .putServices(ConfigKeys.GATEWAY_SERVICE_KEY, ServiceConfig.newBuilder().setPort(8080).build())
+                .setGateway(GatewayConfig.newBuilder().setPublicUrl("http://trac.example.com:8080/"))
                 .build();
-        assertEquals(Optional.of("http://trac.example.com:8080"), RoutingUtils.gatewayPublicOrigin(httpCustom));
+        assertEquals(Optional.of("http://trac.example.com:8080"), RoutingUtils.gatewayPublicUrl(httpCustom));
+        assertFalse(RoutingUtils.gatewayPublicHttps(httpCustom));
 
+        // Direct gateway TLS
         var httpsDefault = PlatformConfig.newBuilder()
                 .setGateway(GatewayConfig.newBuilder()
-                        .setHostname("trac.example.com")
+                        .setPublicUrl("https://trac.example.com:443/")
                         .setTls(GatewayTlsConfig.newBuilder().setCert("cert.pem").setKey("key.pem")))
-                .putServices(ConfigKeys.GATEWAY_SERVICE_KEY, ServiceConfig.newBuilder().setPort(80).build())
                 .build();
         assertTrue(RoutingUtils.gatewayTlsEnabled(httpsDefault));
-        assertEquals(Optional.of("https://trac.example.com"), RoutingUtils.gatewayPublicOrigin(httpsDefault));
+        assertTrue(RoutingUtils.gatewayPublicHttps(httpsDefault));
+        assertEquals(Optional.of("https://trac.example.com"), RoutingUtils.gatewayPublicUrl(httpsDefault));
 
-        var httpsCustomWithIp = PlatformConfig.newBuilder()
-                .setGateway(GatewayConfig.newBuilder()
-                        .setHostname("127.0.0.1")
-                        .setTls(GatewayTlsConfig.newBuilder().setCert("cert.pem").setKey("key.pem")))
-                .putServices(ConfigKeys.GATEWAY_SERVICE_KEY, ServiceConfig.newBuilder().setPort(8080).setTlsPort(8443).build())
+        // Upstream TLS termination (LB/Ingress on 443 or custom port, no gateway.tls)
+        var upstreamTls = PlatformConfig.newBuilder()
+                .setGateway(GatewayConfig.newBuilder().setPublicUrl("https://trac.example.com"))
+                .putServices(ConfigKeys.GATEWAY_SERVICE_KEY, ServiceConfig.newBuilder().setPort(8080).build())
                 .build();
-        assertEquals(Optional.of("https://127.0.0.1:8443"), RoutingUtils.gatewayPublicOrigin(httpsCustomWithIp));
+        assertFalse(RoutingUtils.gatewayTlsEnabled(upstreamTls));
+        assertTrue(RoutingUtils.gatewayPublicHttps(upstreamTls));
+        assertEquals(Optional.of("https://trac.example.com"), RoutingUtils.gatewayPublicUrl(upstreamTls));
+
+        var upstreamTlsCustomPort = PlatformConfig.newBuilder()
+                .setGateway(GatewayConfig.newBuilder().setPublicUrl("HTTPS://corp.example.com:8443/"))
+                .putServices(ConfigKeys.GATEWAY_SERVICE_KEY, ServiceConfig.newBuilder().setPort(8080).build())
+                .build();
+        assertFalse(RoutingUtils.gatewayTlsEnabled(upstreamTlsCustomPort));
+        assertTrue(RoutingUtils.gatewayPublicHttps(upstreamTlsCustomPort));
+        assertEquals(
+                Optional.of("https://corp.example.com:8443"),
+                RoutingUtils.gatewayPublicUrl(upstreamTlsCustomPort));
+
+        var ipWithCustomPort = PlatformConfig.newBuilder()
+                .setGateway(GatewayConfig.newBuilder()
+                        .setPublicUrl("https://127.0.0.1:8443")
+                        .setTls(GatewayTlsConfig.newBuilder().setCert("cert.pem").setKey("key.pem")))
+                .build();
+        assertEquals(Optional.of("https://127.0.0.1:8443"), RoutingUtils.gatewayPublicUrl(ipWithCustomPort));
+
+        // Conflicting http publicUrl with gateway.tls must fail
+        var conflicting = PlatformConfig.newBuilder()
+                .setGateway(GatewayConfig.newBuilder()
+                        .setPublicUrl("http://trac.example.com")
+                        .setTls(GatewayTlsConfig.newBuilder().setCert("cert.pem").setKey("key.pem")))
+                .build();
+        assertThrows(EConfig.class, () -> RoutingUtils.gatewayPublicUrl(conflicting));
+        assertThrows(EConfig.class, () -> RoutingUtils.gatewayPublicHttps(conflicting));
     }
 
     @Test
-    void validateGatewayHostname_rejectsSchemePortAndPath() {
+    void validateGatewayPublicUrl_acceptsValidAndRejectsInvalid() {
 
-        assertEquals("trac.example.com", RoutingUtils.validateGatewayHostname(" trac.example.com "));
-        assertEquals("192.0.2.10", RoutingUtils.validateGatewayHostname("192.0.2.10"));
+        assertEquals("https://trac.example.com", RoutingUtils.validateGatewayPublicUrl(" https://trac.example.com "));
+        assertEquals("https://trac.example.com", RoutingUtils.validateGatewayPublicUrl("https://trac.example.com/"));
+        assertEquals("https://trac.example.com", RoutingUtils.validateGatewayPublicUrl("HTTPS://trac.example.com:443/"));
+        assertEquals("http://192.0.2.10", RoutingUtils.validateGatewayPublicUrl("http://192.0.2.10:80"));
+        assertEquals("https://[::1]:8443", RoutingUtils.validateGatewayPublicUrl("https://[::1]:8443/"));
 
-        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayHostname(""));
-        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayHostname("https://trac.example.com"));
-        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayHostname("trac.example.com:443"));
-        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayHostname("trac.example.com/path"));
-        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayHostname("trac example.com"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl(""));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("trac.example.com"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("ftp://trac.example.com"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https:///trac"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://user@trac.example.com"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://trac.example.com?foo=bar"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://trac.example.com#frag"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://trac.example.com:"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://trac.example.com:0"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://trac.example.com:70000"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://trac.example.com/trac"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://trac.example.com//"));
+        assertThrows(EConfig.class, () -> RoutingUtils.validateGatewayPublicUrl("https://trac example.com"));
     }
 }

@@ -128,16 +128,14 @@ public class TracPlatformGateway extends TracServiceBase {
             proxyPort = serviceConfig.getPort();
 
             var gatewayConfig = platformConfig.getGateway();
-            if (gatewayConfig.hasHostname() && !gatewayConfig.getHostname().isBlank()) {
-                RoutingUtils.validateGatewayHostname(gatewayConfig.getHostname());
-            }
+            var publicUrl = RoutingUtils.gatewayPublicUrl(platformConfig);
 
             tlsEnabled = RoutingUtils.gatewayTlsEnabled(platformConfig);
 
             if (tlsEnabled) {
 
-                if (!gatewayConfig.hasHostname() || gatewayConfig.getHostname().isBlank()) {
-                    throw new EStartup("Gateway TLS requires [gateway.hostname] to be configured for HTTP->HTTPS redirects");
+                if (publicUrl.isEmpty()) {
+                    throw new EStartup("Gateway TLS requires [gateway.publicUrl] to be configured for HTTP->HTTPS redirects");
                 }
 
                 tlsPort = RoutingUtils.gatewayTlsPort(serviceConfig);
@@ -152,8 +150,7 @@ public class TracPlatformGateway extends TracServiceBase {
                 }
 
                 sslContext = GatewayTls.buildSslContext(gatewayConfig.getTls(), configManager);
-                redirectOrigin = RoutingUtils.gatewayPublicOrigin(platformConfig)
-                        .orElseThrow(() -> new EStartup("Could not determine gateway public origin for HTTP->HTTPS redirects"));
+                redirectOrigin = publicUrl.get();
             }
 
             connId = new AtomicInteger();

@@ -122,7 +122,7 @@ public class GatewayTlsTest {
         var backend = new Http1TestServer(backendPort, rootDir.resolve("doc"));
         backend.start();
 
-        var configYaml = buildGatewayYaml(httpPort, httpsPort, "localhost", certFile, keyFile, backendPort, "", "");
+        var configYaml = buildGatewayYaml(httpPort, httpsPort, "https://localhost:" + httpsPort + "/", certFile, keyFile, backendPort, "", "");
         var configFile = tempDir.resolve("gw-https.yaml");
         Files.writeString(configFile, configYaml);
 
@@ -271,7 +271,7 @@ public class GatewayTlsTest {
         backend.start();
 
         var configYaml = buildGatewayYaml(
-                httpPort, httpsPort, "localhost", certFile, keyFile, backendPort,
+                httpPort, httpsPort, "https://localhost:" + httpsPort, certFile, keyFile, backendPort,
                 "    protocols:\n      - TLSv1.2\n",
                 "    ciphers:\n      - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\n");
         var configFile = tempDir.resolve("gw-tls12-override.yaml");
@@ -327,7 +327,7 @@ public class GatewayTlsTest {
 
         var configFile = tempDir.resolve("gw-random-key.yaml");
         Files.writeString(configFile, buildGatewayYaml(
-                httpPort, httpsPort, "localhost", freshCertFile, freshKeyFile, backendPort, "", ""));
+                httpPort, httpsPort, "https://localhost:" + httpsPort, freshCertFile, freshKeyFile, backendPort, "", ""));
 
         var gateway = startGateway(configFile);
 
@@ -378,38 +378,51 @@ public class GatewayTlsTest {
 
         var backendPort = freePort();
 
-        // Missing hostname
-        var missingHost = tempDir.resolve("bad-no-host.yaml");
-        Files.writeString(missingHost, buildGatewayYaml(freePort(), freePort(), null, certFile, keyFile, backendPort, "", ""));
-        Assertions.assertThrows(EStartup.class, () -> startGateway(missingHost));
+        // Missing publicUrl
+        var missingUrl = tempDir.resolve("bad-no-url.yaml");
+        Files.writeString(missingUrl, buildGatewayYaml(freePort(), freePort(), null, certFile, keyFile, backendPort, "", ""));
+        Assertions.assertThrows(EStartup.class, () -> startGateway(missingUrl));
 
-        // Invalid hostname (contains scheme)
-        var badHost = tempDir.resolve("bad-host.yaml");
-        Files.writeString(badHost, buildGatewayYaml(freePort(), freePort(), "https://localhost", certFile, keyFile, backendPort, "", ""));
-        Assertions.assertThrows(EStartup.class, () -> startGateway(badHost));
+        // Invalid publicUrl (missing scheme)
+        var badUrl = tempDir.resolve("bad-url.yaml");
+        Files.writeString(badUrl, buildGatewayYaml(freePort(), freePort(), "localhost", certFile, keyFile, backendPort, "", ""));
+        Assertions.assertThrows(EStartup.class, () -> startGateway(badUrl));
+
+        // Invalid publicUrl (includes non-root path)
+        var pathUrl = tempDir.resolve("bad-path-url.yaml");
+        Files.writeString(pathUrl, buildGatewayYaml(freePort(), freePort(), "https://localhost/trac", certFile, keyFile, backendPort, "", ""));
+        Assertions.assertThrows(EStartup.class, () -> startGateway(pathUrl));
+
+        // Conflicting http:// publicUrl with gateway.tls
+        var httpUrlWithTls = tempDir.resolve("bad-http-url.yaml");
+        Files.writeString(httpUrlWithTls, buildGatewayYaml(freePort(), freePort(), "http://localhost", certFile, keyFile, backendPort, "", ""));
+        Assertions.assertThrows(EStartup.class, () -> startGateway(httpUrlWithTls));
 
         // Colliding HTTP and TLS ports
         var samePort = freePort();
         var portCollision = tempDir.resolve("bad-same-port.yaml");
-        Files.writeString(portCollision, buildGatewayYaml(samePort, samePort, "localhost", certFile, keyFile, backendPort, "", ""));
+        Files.writeString(portCollision, buildGatewayYaml(samePort, samePort, "https://localhost:" + samePort, certFile, keyFile, backendPort, "", ""));
         Assertions.assertThrows(EStartup.class, () -> startGateway(portCollision));
 
         // Mismatched cert and key
         var mismatch = tempDir.resolve("bad-mismatch.yaml");
-        Files.writeString(mismatch, buildGatewayYaml(freePort(), freePort(), "localhost", certFile, otherKeyFile, backendPort, "", ""));
+        var mismatchTlsPort = freePort();
+        Files.writeString(mismatch, buildGatewayYaml(freePort(), mismatchTlsPort, "https://localhost:" + mismatchTlsPort, certFile, otherKeyFile, backendPort, "", ""));
         Assertions.assertThrows(EStartup.class, () -> startGateway(mismatch));
 
         // Unknown cipher override fails fast
         var badCipher = tempDir.resolve("bad-cipher.yaml");
+        var badCipherTlsPort = freePort();
         Files.writeString(badCipher, buildGatewayYaml(
-                freePort(), freePort(), "localhost", certFile, keyFile, backendPort,
+                freePort(), badCipherTlsPort, "https://localhost:" + badCipherTlsPort, certFile, keyFile, backendPort,
                 "", "    ciphers:\n      - TLS_NOT_A_REAL_CIPHER\n"));
         Assertions.assertThrows(EStartup.class, () -> startGateway(badCipher));
 
         // Unknown protocol override fails fast
         var badProtocol = tempDir.resolve("bad-protocol.yaml");
+        var badProtoTlsPort = freePort();
         Files.writeString(badProtocol, buildGatewayYaml(
-                freePort(), freePort(), "localhost", certFile, keyFile, backendPort,
+                freePort(), badProtoTlsPort, "https://localhost:" + badProtoTlsPort, certFile, keyFile, backendPort,
                 "    protocols:\n      - TLSv9.9\n", ""));
         Assertions.assertThrows(EStartup.class, () -> startGateway(badProtocol));
     }
@@ -425,17 +438,17 @@ public class GatewayTlsTest {
     }
 
     private static String buildGatewayYaml(
-            int httpPort, int httpsPort, String hostname,
+            int httpPort, int httpsPort, String publicUrl,
             Path cert, Path key, int backendPort,
             String protocolsBlock, String ciphersBlock) {
 
-        var hostLine = hostname != null ? "  hostname: " + hostname + "\n" : "";
+        var publicUrlLine = publicUrl != null ? "  publicUrl: " + publicUrl + "\n" : "";
 
         return "platformInfo:\n"
                 + "  environment: UNIT_TESTS\n"
                 + "  production: false\n"
                 + "gateway:\n"
-                + hostLine
+                + publicUrlLine
                 + "  tls:\n"
                 + "    cert: " + cert.toAbsolutePath() + "\n"
                 + "    key: " + key.toAbsolutePath() + "\n"
