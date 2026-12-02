@@ -105,8 +105,8 @@ service TracOrchestratorApi {
   /**
    * Launch a job from a job template.
    *
-   * The job is built from the template at an explicit version and the argument values given,
-   * then validated and run as an ordinary job. Use checkJob() or followJob() to track it.
+   * The job is built from the template at an explicit object version, read at its latest tag, and the argument
+   * values given, then validated and run as an ordinary job. Use checkJob() or followJob() to track it.
    */
   rpc launchJob (JobLaunchRequest) returns (JobStatus) {
     option (google.api.http) = {
@@ -166,7 +166,7 @@ message JobLaunchRequest {
 
   string tenant = 1;
 
-  /// The job template, at an explicit version
+  /// The job template, at an explicit object version and the latest tag, so a launch always sees the template's current attributes
   metadata.TagSelector template = 2;
 
   /// The job type, which must match the job type of the template

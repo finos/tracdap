@@ -40,9 +40,9 @@ import static org.finos.tracdap.common.validation.core.ValidatorUtils.field;
  *
  * <p>A template is checked as its job would be, with each argument's target treated as supplied.
  * Fixed values get the same checks as in a job. An argument must target a parameter, input or model node that exists,
- * its default value and restricted object are checked against the target, and the argument's own value is checked
- * when a job is launched. Checks that depend on a model argument with no default (a model downstream of it, or an
- * output it produces) also wait for launch.</p>
+ * its default value, restricted object and optional flag are checked against the target, and the argument's own value
+ * is checked when a job is launched. Checks that depend on a model argument (a model downstream of it, or an output it
+ * produces) also wait for launch.</p>
  *
  * <p>The metadata bundle holds the objects the template refers to, and the latest version of each restricted object,
  * keyed by a latest selector for each type it may have.</p>
@@ -177,14 +177,14 @@ public class JobTemplateConsistencyValidator {
 
         var flow = ctx.getMetadataBundle().getObject(job.getFlow()).getFlow();
 
-        if (template.getModelsCount() > 0 && !declaresParametersAndInputs(flow)) {
+        if (template.getModelsCount() > 0 && !declaresInputs(flow)) {
 
             ctx = ctx.pushMap(JT_MODELS, JobTemplateDefinition::getModelsMap);
 
             for (var arg : new TreeMap<>(template.getModelsMap()).entrySet()) {
                 ctx = ctx.pushMapKey(arg.getKey())
                         .error(String.format(
-                                "Model node [%s] can be an argument only in a flow that declares its parameters and inputs",
+                                "Model node [%s] can be an argument only in a flow that declares its inputs",
                                 arg.getValue().getTarget()))
                         .pop();
             }
@@ -192,15 +192,11 @@ public class JobTemplateConsistencyValidator {
             return ctx.pop();
         }
 
-        // Defaults stand in for their arguments, so a default is checked as the value it would be at launch
+        // Parameter defaults stand in for their arguments, so a default is checked as the value it would be at launch
 
         var probe = job.toBuilder();
         template.getParametersMap().values().stream().filter(JobTemplateParameter::hasDefaultValue)
                 .forEach(arg -> probe.putParameters(arg.getTarget(), arg.getDefaultValue()));
-        template.getInputsMap().values().stream().filter(JobTemplateInput::hasDefaultValue)
-                .forEach(arg -> probe.putInputs(arg.getTarget(), arg.getDefaultValue()));
-        template.getModelsMap().values().stream().filter(JobTemplateModel::hasDefaultValue)
-                .forEach(arg -> probe.putModels(arg.getTarget(), arg.getDefaultValue()));
 
         var builder = new GraphBuilder(
                 NodeNamespace.ROOT, ctx.getMetadataBundle(), ctx.getResourceBundle(),
@@ -273,7 +269,7 @@ public class JobTemplateConsistencyValidator {
 
             if (node == null)
                 ctx = ctx.error(String.format("Unexpected input [%s]", input.getKey()));
-            else
+            else if (!awaitsModelArgument(node, openModels, graph))
                 ctx = JobConsistencyValidator.inputMatchesSchema(input.getKey(), input.getValue(), node, ctx);
 
             ctx = ctx.pop();
@@ -281,7 +277,7 @@ public class JobTemplateConsistencyValidator {
 
         ctx = missingItems(
                 "input", inputNodes, job.getInputsMap().keySet(), inputTargets.keySet(),
-                JobConsistencyValidator::allowOptionalFlowInputs, ctx);
+                node -> JobConsistencyValidator.allowOptionalFlowInputs(node) || awaitsModelArgument(node, openModels, graph), ctx);
 
         ctx = ctx.pop();
 
@@ -319,13 +315,8 @@ public class JobTemplateConsistencyValidator {
             if (node == null) {
                 ctx = noSuchTarget(arg.getKey(), "model node", target, "flow", ctx);
             }
-            else {
-
-                if (arg.getValue().hasDefaultValue() && !dependsOn(node, openModels))
-                    ctx = JobConsistencyValidator.modelMatchesFlow(target, arg.getValue().getDefaultValue(), node, graph, ctx);
-
-                if (arg.getValue().hasObjectId())
-                    ctx = restrictedObject(arg.getKey(), arg.getValue().getObjectId(), List.of(ObjectType.MODEL), ObjectType.MODEL, ctx);
+            else if (arg.getValue().hasObjectId()) {
+                ctx = restrictedObject(arg.getKey(), arg.getValue().getObjectId(), List.of(ObjectType.MODEL), ObjectType.MODEL, ctx);
             }
 
             ctx = ctx.pop();
@@ -368,8 +359,8 @@ public class JobTemplateConsistencyValidator {
             }
             else {
 
-                if (arg.getValue().hasDefaultValue())
-                    ctx = JobConsistencyValidator.inputMatchesSchema(target, arg.getValue().getDefaultValue(), node, ctx);
+                if (arg.getValue().getOptional() && !JobConsistencyValidator.allowOptionalFlowInputs(node) && !awaitsModelArgument(node, openModels, graph))
+                    ctx = optionalTargetRequired(arg.getKey(), target, ctx);
 
                 var inputSchema = node.payload().modelInputSchema();
                 var expectedType = inputSchema != null ? inputSchema.getObjectType() : null;
@@ -384,10 +375,7 @@ public class JobTemplateConsistencyValidator {
         return ctx.pop();
     }
 
-    private static boolean declaresParametersAndInputs(FlowDefinition flow) {
-
-        if (flow.getParametersCount() == 0)
-            return false;
+    static boolean declaresInputs(FlowDefinition flow) {
 
         return flow.getNodesMap().entrySet().stream()
                 .filter(node -> node.getValue().getNodeType() == FlowNodeType.INPUT_NODE)
@@ -399,6 +387,19 @@ public class JobTemplateConsistencyValidator {
         return graph.nodes().values().stream()
                 .filter(node -> node.payload().flowNode().getNodeType() == nodeType)
                 .collect(Collectors.toMap(node -> node.nodeId().name(), node -> node));
+    }
+
+    // An input with no schema from the flow or a fixed model takes its schema from a model argument, known at launch
+    private static boolean awaitsModelArgument(Node<NodeMetadata> inputNode, Set<String> openModels, GraphSection<NodeMetadata> graph) {
+
+        if (inputNode.payload().modelInputSchema() != null)
+            return false;
+
+        var inputName = inputNode.nodeId().name();
+
+        return graph.nodes().values().stream()
+                .filter(node -> openModels.contains(node.nodeId().name()))
+                .anyMatch(node -> dependsOn(node, Set.of(inputName)));
     }
 
     private static boolean dependsOn(Node<NodeMetadata> node, Set<String> nodeNames) {
@@ -518,8 +519,8 @@ public class JobTemplateConsistencyValidator {
             }
             else {
 
-                if (arg.getValue().hasDefaultValue())
-                    ctx = JobConsistencyValidator.inputMatchesSchema(target, arg.getValue().getDefaultValue(), inputDef, ctx);
+                if (arg.getValue().getOptional() && !JobConsistencyValidator.allowOptionalModelInputs(inputDef))
+                    ctx = optionalTargetRequired(arg.getKey(), target, ctx);
 
                 if (arg.getValue().hasObjectId())
                     ctx = restrictedObject(arg.getKey(), arg.getValue().getObjectId(), INPUT_TYPES, inputDef.getObjectType(), ctx);
@@ -597,6 +598,13 @@ public class JobTemplateConsistencyValidator {
         return ctx.error(String.format(
                 "Argument [%s] targets %s [%s], which the %s does not have",
                 argName, kind, target, owner));
+    }
+
+    private static ValidationContext optionalTargetRequired(String argName, String target, ValidationContext ctx) {
+
+        return ctx.error(String.format(
+                "Argument [%s] cannot be optional, its target input [%s] is required",
+                argName, target));
     }
 
     private static ValidationContext restrictedObject(

@@ -157,6 +157,7 @@ public class OrchestratorApiValidator {
                 .apply(ObjectIdValidator::tagSelector, TagSelector.class)
                 .apply(ObjectIdValidator::selectorType, TagSelector.class, ObjectType.JOB_TEMPLATE)
                 .apply(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
+                .apply(ObjectIdValidator::latestTag, TagSelector.class)
                 .pop();
 
         ctx = ctx.push(JLR_JOB_TYPE)

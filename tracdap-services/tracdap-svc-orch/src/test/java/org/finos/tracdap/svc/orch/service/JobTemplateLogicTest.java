@@ -17,6 +17,10 @@
 package org.finos.tracdap.svc.orch.service;
 
 import org.finos.tracdap.api.JobLaunchRequest;
+import org.finos.tracdap.api.TracErrorDetails;
+import org.finos.tracdap.api.TracErrorItem;
+import org.finos.tracdap.common.exception.EConsistencyValidation;
+import org.finos.tracdap.common.exception.EInputValidation;
 import org.finos.tracdap.common.metadata.MetadataCodec;
 import org.finos.tracdap.metadata.*;
 import org.finos.tracdap.test.meta.SampleMetadata;
@@ -48,7 +52,6 @@ class JobTemplateLogicTest {
                         .setDefaultValue(MetadataCodec.encodeValue(2.0)).build())
                 .putInputs("portfolio", JobTemplateInput.newBuilder().setTarget("accounts").build())
                 .putInputs("exclusions", JobTemplateInput.newBuilder().setTarget("exclude_ids").setOptional(true).build())
-                .putInputs("settings", JobTemplateInput.newBuilder().setTarget("settings").setOptional(true).setDefaultValue(DATA_2).build())
                 .putModels("scorecard", JobTemplateModel.newBuilder().setTarget("model_b").build())
                 .build();
     }
@@ -71,9 +74,8 @@ class JobTemplateLogicTest {
         Assertions.assertEquals(MetadataCodec.encodeValue("2026-11-30"), job.getParametersOrThrow("date_param"));
         Assertions.assertEquals(DATA_1, job.getInputsOrThrow("accounts"));
 
-        // Optional arguments left out take their defaults, or leave their target out of the job
+        // An optional parameter left out takes its default, an optional input left out is left out of the job
         Assertions.assertEquals(MetadataCodec.encodeValue(2.0), job.getParametersOrThrow("scale_param"));
-        Assertions.assertEquals(DATA_2, job.getInputsOrThrow("settings"));
         Assertions.assertFalse(job.containsInputs("exclude_ids"));
     }
 
@@ -84,14 +86,14 @@ class JobTemplateLogicTest {
                 .putParameters("reporting_date", MetadataCodec.encodeValue("2026-11-30"))
                 .putParameters("scale", MetadataCodec.encodeValue(5.0))
                 .putInputs("portfolio", DATA_1)
-                .putInputs("settings", DATA_1)
+                .putInputs("exclusions", DATA_2)
                 .putModels("scorecard", MODEL_B)
                 .build();
 
         var job = JobTemplateLogic.buildJob(runFlowTemplate(), request).getRunFlow();
 
         Assertions.assertEquals(MetadataCodec.encodeValue(5.0), job.getParametersOrThrow("scale_param"));
-        Assertions.assertEquals(DATA_1, job.getInputsOrThrow("settings"));
+        Assertions.assertEquals(DATA_2, job.getInputsOrThrow("exclude_ids"));
     }
 
     @Test
@@ -189,5 +191,50 @@ class JobTemplateLogicTest {
 
         var supplied = JobTemplateLogic.buildJob(template, JobLaunchRequest.newBuilder().putPaths("report_file", "reports/2026-11.csv").build());
         Assertions.assertEquals("reports/2026-11.csv", supplied.getExportData().getPlacementsOrThrow("report").getLocation().getStoragePath());
+    }
+
+    @Test
+    void argumentErrors_reportedAgainstArguments() {
+
+        var details = TracErrorDetails.newBuilder()
+                .setMessage("Consistency check failed for [JobDefinition]")
+                .addItems(TracErrorItem.newBuilder().setFieldPath("runFlow.inputs[accounts]").setDetail("Wrong schema"))
+                .addItems(TracErrorItem.newBuilder().setFieldPath("job.runFlow.parameters[date_param]").setDetail("Wrong type"))
+                .addItems(TracErrorItem.newBuilder().setFieldPath("runFlow.models[model_b].objectVersion").setDetail("Bad model"))
+                .addItems(TracErrorItem.newBuilder().setFieldPath("runFlow.models[model_a]").setDetail("Fixed model"))
+                .addItems(TracErrorItem.newBuilder().setFieldPath("runFlow.inputs[accounts_extra]").setDetail("Not an argument"))
+                .build();
+
+        var error = JobTemplateLogic.argumentErrors(runFlowTemplate(), new EConsistencyValidation(details.getMessage(), details));
+
+        Assertions.assertInstanceOf(EConsistencyValidation.class, error);
+
+        var items = error.getDetails().getItemsList();
+        Assertions.assertEquals("inputs[portfolio]", items.get(0).getFieldPath());
+        Assertions.assertEquals("Argument [portfolio]: Wrong schema", items.get(0).getDetail());
+        Assertions.assertEquals("parameters[reporting_date]", items.get(1).getFieldPath());
+        Assertions.assertEquals("Argument [reporting_date]: Wrong type", items.get(1).getDetail());
+        Assertions.assertEquals("models[scorecard]", items.get(2).getFieldPath());
+        Assertions.assertEquals("Argument [scorecard]: Bad model", items.get(2).getDetail());
+
+        // Fixed values are not arguments, their errors keep the job's field path
+        Assertions.assertEquals("runFlow.models[model_a]", items.get(3).getFieldPath());
+        Assertions.assertEquals("Fixed model", items.get(3).getDetail());
+        Assertions.assertEquals("runFlow.inputs[accounts_extra]", items.get(4).getFieldPath());
+    }
+
+    @Test
+    void argumentErrors_pathArguments() {
+
+        var details = TracErrorDetails.newBuilder()
+                .setMessage("Validation failed for [JobRequest]")
+                .addItems(TracErrorItem.newBuilder().setFieldPath("job.importData.captures[extra].location.storagePath").setDetail("Not a data file"))
+                .build();
+
+        var error = JobTemplateLogic.argumentErrors(importTemplate(), new EInputValidation(details.getMessage(), details));
+
+        Assertions.assertInstanceOf(EInputValidation.class, error);
+        Assertions.assertEquals("paths[extra_file]", error.getDetails().getItems(0).getFieldPath());
+        Assertions.assertEquals("Argument [extra_file]: Not a data file", error.getDetails().getItems(0).getDetail());
     }
 }

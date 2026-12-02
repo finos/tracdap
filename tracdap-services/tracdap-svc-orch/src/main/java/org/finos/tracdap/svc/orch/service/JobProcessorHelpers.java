@@ -114,7 +114,7 @@ public class JobProcessorHelpers {
         return loadMetadata(jobState, selectors);
     }
 
-    JobState loadMetadata(JobState jobState, List<TagSelector> selectors) {
+    private JobState loadMetadata(JobState jobState, List<TagSelector> selectors) {
 
         log.info("Loading additional required metadata...");
 

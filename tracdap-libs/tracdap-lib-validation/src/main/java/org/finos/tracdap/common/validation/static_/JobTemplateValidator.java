@@ -48,8 +48,6 @@ public class JobTemplateValidator {
             JobType.IMPORT_DATA,
             JobType.EXPORT_DATA);
 
-    private static final List<ObjectType> INPUT_TYPES = List.of(ObjectType.DATA, ObjectType.FILE);
-
     private static final Descriptors.Descriptor JOB_TEMPLATE;
     private static final Descriptors.FieldDescriptor JT_JOB;
     private static final Descriptors.FieldDescriptor JT_PARAMETERS;
@@ -99,12 +97,10 @@ public class JobTemplateValidator {
 
     private static final Descriptors.Descriptor TEMPLATE_INPUT;
     private static final Descriptors.FieldDescriptor TI_TARGET;
-    private static final Descriptors.FieldDescriptor TI_DEFAULT_VALUE;
     private static final Descriptors.FieldDescriptor TI_OBJECT_ID;
 
     private static final Descriptors.Descriptor TEMPLATE_MODEL;
     private static final Descriptors.FieldDescriptor TM_TARGET;
-    private static final Descriptors.FieldDescriptor TM_DEFAULT_VALUE;
     private static final Descriptors.FieldDescriptor TM_OBJECT_ID;
 
     private static final Descriptors.Descriptor TEMPLATE_PATH;
@@ -162,12 +158,10 @@ public class JobTemplateValidator {
 
         TEMPLATE_INPUT = JobTemplateInput.getDescriptor();
         TI_TARGET = field(TEMPLATE_INPUT, JobTemplateInput.TARGET_FIELD_NUMBER);
-        TI_DEFAULT_VALUE = field(TEMPLATE_INPUT, JobTemplateInput.DEFAULTVALUE_FIELD_NUMBER);
         TI_OBJECT_ID = field(TEMPLATE_INPUT, JobTemplateInput.OBJECTID_FIELD_NUMBER);
 
         TEMPLATE_MODEL = JobTemplateModel.getDescriptor();
         TM_TARGET = field(TEMPLATE_MODEL, JobTemplateModel.TARGET_FIELD_NUMBER);
-        TM_DEFAULT_VALUE = field(TEMPLATE_MODEL, JobTemplateModel.DEFAULTVALUE_FIELD_NUMBER);
         TM_OBJECT_ID = field(TEMPLATE_MODEL, JobTemplateModel.OBJECTID_FIELD_NUMBER);
 
         TEMPLATE_PATH = JobTemplatePath.getDescriptor();
@@ -437,14 +431,6 @@ public class JobTemplateValidator {
                 .apply(targetNotFixed("input", fixedInputs.keySet()))
                 .pop();
 
-        ctx = ctx.push(TI_DEFAULT_VALUE)
-                .apply(CommonValidators.onlyIf(arg.getOptional(), "the argument is optional"))
-                .apply(ObjectIdValidator::tagSelector, TagSelector.class)
-                .apply(ObjectIdValidator::selectorType, TagSelector.class, INPUT_TYPES)
-                .apply(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
-                .apply(defaultMatchesRestriction(arg.hasObjectId(), arg.getObjectId()), TagSelector.class)
-                .pop();
-
         ctx = ctx.push(TI_OBJECT_ID)
                 .apply(CommonValidators::optional)
                 .apply(CommonValidators::uuid)
@@ -461,14 +447,6 @@ public class JobTemplateValidator {
                 .apply(CommonValidators::required)
                 .apply(CommonValidators::identifier)
                 .apply(targetNotFixed("model", fixedModels.keySet()))
-                .pop();
-
-        ctx = ctx.push(TM_DEFAULT_VALUE)
-                .apply(CommonValidators.onlyIf(arg.getOptional(), "the argument is optional"))
-                .apply(ObjectIdValidator::tagSelector, TagSelector.class)
-                .apply(ObjectIdValidator::selectorType, TagSelector.class, ObjectType.MODEL)
-                .apply(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
-                .apply(defaultMatchesRestriction(arg.hasObjectId(), arg.getObjectId()), TagSelector.class)
                 .pop();
 
         ctx = ctx.push(TM_OBJECT_ID)
@@ -534,19 +512,6 @@ public class JobTemplateValidator {
                 return ctx.error(String.format(
                         "A path argument must target a %s of the job with its storage path left out, [%s] is not one",
                         kind, target));
-            }
-
-            return ctx;
-        };
-    }
-
-    private static ValidationFunction.Typed<TagSelector> defaultMatchesRestriction(boolean restricted, String objectId) {
-
-        return (selector, ctx) -> {
-
-            if (restricted && !selector.getObjectId().equals(objectId)) {
-                return ctx.error(String.format(
-                        "The default value must be a version of the restricted object [%s]", objectId));
             }
 
             return ctx;

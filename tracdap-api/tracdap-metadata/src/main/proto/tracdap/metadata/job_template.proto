@@ -83,14 +83,11 @@ message JobTemplateInput {
   /// A label for display
   string label = 2;
 
-  /// An optional argument may be left out at launch
+  /// An optional argument may be left out at launch, leaving the input out of the job, allowed only for an optional input
   bool optional = 3;
 
-  /// The input used when an optional argument is left out at launch, at an explicit version
-  optional TagSelector defaultValue = 4;
-
   /// If set, a value given for the argument must be a version of this object
-  optional string objectId = 5;
+  optional string objectId = 4;
 }
 
 /**
@@ -104,14 +101,8 @@ message JobTemplateModel {
   /// A label for display
   string label = 2;
 
-  /// An optional argument may be left out at launch
-  bool optional = 3;
-
-  /// The model used when an optional argument is left out at launch, at an explicit version
-  optional TagSelector defaultValue = 4;
-
   /// If set, a value given for the argument must be a version of this object
-  optional string objectId = 5;
+  optional string objectId = 3;
 }
 
 /**

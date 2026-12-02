@@ -173,10 +173,25 @@ class JobTemplateConsistencyTest {
                     .build();
 
             if (scenarioName.equals("chain"))
-                expectError(template, job.metadata, "Model node [aggregate] can be an argument only in a flow that declares its parameters and inputs");
+                expectError(template, job.metadata, "Model node [aggregate] can be an argument only in a flow that declares its inputs");
             else
                 expectValid(template, job.metadata);
         }
+    }
+
+    @Test
+    void runFlow_modelArgumentInFlowWithoutParameters() {
+
+        var job = scenarioJob("type_only");
+        var jobDef = job.definition(false);
+        var runFlow = jobDef.getRunFlow().toBuilder().removeModels("aggregate");
+
+        var template = JobTemplateDefinition.newBuilder()
+                .setJob(jobDef.toBuilder().setRunFlow(runFlow))
+                .putModels("summary_model", JobTemplateModel.newBuilder().setTarget("aggregate").build())
+                .build();
+
+        expectValid(template, job.metadata);
     }
 
     @Test
@@ -225,33 +240,40 @@ class JobTemplateConsistencyTest {
     }
 
     @Test
-    void runFlow_defaultsChecked() {
+    void runFlow_parameterDefaultChecked() {
 
         var job = scenarioJob("declared_full");
         var jobDef = job.definition(false);
-        var schema = job.metadata.getObject(jobDef.getRunFlow().getInputsOrThrow("accounts")).getData().getSchema();
-
-        var goodDefault = addData(job.metadata, schema);
-        var template = inputArgument(jobDef);
-        template.putInputs("portfolio", JobTemplateInput.newBuilder().setTarget("accounts")
-                .setOptional(true).setDefaultValue(MetadataUtil.selectorFor(goodDefault)).build());
-        expectValid(template.build(), job.metadata);
-
-        var wrongSchema = addData(job.metadata, SchemaDefinition.newBuilder()
-                .setSchemaType(SchemaType.TABLE_SCHEMA)
-                .setTable(TableSchema.newBuilder().addFields(FieldSchema.newBuilder()
-                        .setFieldName("something_else").setFieldType(BasicType.STRING)))
-                .build());
-        template.putInputs("portfolio", JobTemplateInput.newBuilder().setTarget("accounts")
-                .setOptional(true).setDefaultValue(MetadataUtil.selectorFor(wrongSchema)).build());
-        expectError(template.build(), job.metadata, "is not available in the supplied dataset");
-
         var runFlow = jobDef.getRunFlow().toBuilder().clearParameters();
-        var param = JobTemplateDefinition.newBuilder()
+
+        var good = JobTemplateDefinition.newBuilder()
+                .setJob(jobDef.toBuilder().setRunFlow(runFlow))
+                .putParameters("min", JobTemplateParameter.newBuilder().setTarget("min_amount").setOptional(true)
+                        .setDefaultValue(MetadataCodec.encodeValue(1.0)).build());
+        expectValid(good.build(), job.metadata);
+
+        var wrongType = JobTemplateDefinition.newBuilder()
                 .setJob(jobDef.toBuilder().setRunFlow(runFlow))
                 .putParameters("min", JobTemplateParameter.newBuilder().setTarget("min_amount").setOptional(true)
                         .setDefaultValue(MetadataCodec.encodeValue("not a float")).build());
-        expectError(param.build(), job.metadata, "Parameter [min_amount] has the wrong type");
+        expectError(wrongType.build(), job.metadata, "Parameter [min_amount] has the wrong type");
+    }
+
+    @Test
+    void runFlow_optionalInputArgument() {
+
+        var job = scenarioJob("dynamic_optional_supplied");
+        var jobDef = job.definition(false);
+        var runFlow = jobDef.getRunFlow().toBuilder().clearInputs();
+
+        var template = JobTemplateDefinition.newBuilder()
+                .setJob(jobDef.toBuilder().setRunFlow(runFlow))
+                .putInputs("source", JobTemplateInput.newBuilder().setTarget("source").build())
+                .putInputs("exclusions", JobTemplateInput.newBuilder().setTarget("exclude_ids").setOptional(true).build());
+        expectValid(template.build(), job.metadata);
+
+        template.putInputs("source", JobTemplateInput.newBuilder().setTarget("source").setOptional(true).build());
+        expectError(template.build(), job.metadata, "Argument [source] cannot be optional, its target input [source] is required");
     }
 
     @Test
@@ -332,6 +354,11 @@ class JobTemplateConsistencyTest {
         var fixedInput = JobTemplateDefinition.newBuilder().setJob(fixedJob)
                 .putParameters("min", JobTemplateParameter.newBuilder().setTarget("min_amount").build());
         expectValid(fixedInput.build(), fixture.metadata);
+
+        var optionalRequired = JobTemplateDefinition.newBuilder().setJob(fixture.job())
+                .putParameters("min", JobTemplateParameter.newBuilder().setTarget("min_amount").build())
+                .putInputs("portfolio", JobTemplateInput.newBuilder().setTarget("accounts").setOptional(true).build());
+        expectError(optionalRequired.build(), fixture.metadata, "Argument [portfolio] cannot be optional, its target input [accounts] is required");
     }
 
     @Test

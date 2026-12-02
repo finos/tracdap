@@ -39,7 +39,9 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.function.Executable;
 
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -92,6 +94,7 @@ public class JobTemplateTest {
             .build();
 
     static TagHeader modelId;
+    static TagHeader otherModelId;
     static TagHeader inputDataId;
     static TagHeader otherDataId;
     static TagHeader contextId;
@@ -115,6 +118,7 @@ public class JobTemplateTest {
                 .build();
 
         modelId = Helpers.doModelImport(platform, TEST_TENANT, modelStub, List.of(), List.of()).getHeader();
+        otherModelId = Helpers.doModelImport(platform, TEST_TENANT, modelStub, List.of(), List.of()).getHeader();
     }
 
     @Test @Order(102)
@@ -215,9 +219,8 @@ public class JobTemplateTest {
 
         // A different model is a new template
         var otherModel = restrictedTemplate("x").toBuilder();
-        otherModel.getJobBuilder().getRunModelBuilder().setModel(MetadataUtil.selectorFor(inputDataId).toBuilder()
-                .setObjectType(ObjectType.MODEL).build());
-        expectError(Status.Code.FAILED_PRECONDITION, "",
+        otherModel.getJobBuilder().getRunModelBuilder().setModel(MetadataUtil.selectorFor(otherModelId));
+        expectError(Status.Code.FAILED_PRECONDITION, "The model of a job template cannot change",
                 () -> orchClient.updateJobTemplate(templateRequest(otherModel.build())
                         .setPriorVersion(MetadataUtil.selectorFor(restrictedV2)).build()));
 
@@ -272,7 +275,7 @@ public class JobTemplateTest {
         Assertions.assertEquals(MetadataUtil.selectorFor(modelId), job.getRunModel().getModel());
         Assertions.assertEquals(MetadataCodec.encodeValue("pandas"), job.getRunModel().getParametersOrThrow("data_framework"));
         Assertions.assertEquals(MetadataUtil.selectorFor(inputDataId), job.getRunModel().getInputsOrThrow("round_trip_input"));
-        Assertions.assertEquals(MetadataUtil.selectorFor(restrictedV1).toBuilder().setLatestTag(true).build(), job.getTemplate());
+        Assertions.assertEquals(templateSelector(restrictedV1), job.getTemplate());
         Assertions.assertEquals(MetadataUtil.selectorFor(contextId), job.getContext());
 
         checkTemplate(jobTag, restrictedV1);
@@ -306,15 +309,13 @@ public class JobTemplateTest {
 
         TestJobHooks.VALIDATIONS.clear();
 
-        // The request names the first tag of version 2, the template has since been renamed with a tag-only update
-        var firstTag = MetadataUtil.selectorFor(restrictedV2).toBuilder().setTagVersion(1).build();
-
-        var status = platform.orchClientBlocking().launchJob(launchRequest(restrictedV2).setTemplate(firstTag).build());
+        // The template has been renamed with a tag-only update since version 2 was saved
+        var status = platform.orchClientBlocking().launchJob(launchRequest(restrictedV2).build());
         Helpers.waitForJob(platform.orchClientBlocking(), TEST_TENANT, status.getJobId());
 
         var jobTag = readLatest(status.getJobId());
         checkTemplate(jobTag, restrictedV2);
-        Assertions.assertTrue(jobTag.getDefinition().getJob().getTemplate().getLatestTag());
+        Assertions.assertEquals(templateSelector(restrictedV2), jobTag.getDefinition().getJob().getTemplate());
 
         // The job validation hook sees the template's current tag
         var validation = TestJobHooks.VALIDATIONS.stream().filter(v -> v.definition().hasTemplate()).findFirst().orElseThrow();
@@ -323,6 +324,19 @@ public class JobTemplateTest {
 
         Assertions.assertEquals(2, templateTag.getHeader().getTagVersion());
         Assertions.assertEquals("Round trip, renamed", MetadataCodec.decodeStringValue(templateTag.getAttrsOrThrow("template_name")));
+    }
+
+    @Test @Order(308)
+    void launchJob_fixedTagRefused() {
+
+        var firstTag = MetadataUtil.selectorFor(restrictedV2).toBuilder().setTagVersion(1).build();
+        var orchClient = platform.orchClientBlocking();
+
+        expectError(Status.Code.INVALID_ARGUMENT, "must refer to the latest tag version",
+                () -> orchClient.launchJob(launchRequest(restrictedV2).setTemplate(firstTag).build()));
+
+        expectError(Status.Code.INVALID_ARGUMENT, "must refer to the latest tag version",
+                () -> orchClient.validateLaunch(launchRequest(restrictedV2).setTemplate(firstTag).build()));
     }
 
     @Test @Order(303)
@@ -356,9 +370,10 @@ public class JobTemplateTest {
             expectError(Status.Code.INVALID_ARGUMENT, "explicit",
                     () -> launch.apply(launchRequest(restrictedV1).setTemplate(MetadataUtil.selectorForLatest(restrictedV1)).build()));
 
-            // The built job gets the full job validation: here the dataset does not fit the model's input
-            expectError(Status.Code.FAILED_PRECONDITION, "",
-                    () -> launch.apply(launchRequest(openTemplate).putInputs("portfolio", MetadataUtil.selectorFor(otherDataId)).build()));
+            // The built job gets the full job validation, reported against the argument: here the dataset does not fit the model's input
+            expectErrorParts(Status.Code.FAILED_PRECONDITION,
+                    () -> launch.apply(launchRequest(openTemplate).putInputs("portfolio", MetadataUtil.selectorFor(otherDataId)).build()),
+                    "Argument [portfolio]: ", "is not available in the supplied dataset");
         }
     }
 
@@ -436,13 +451,14 @@ public class JobTemplateTest {
 
         var launch = JobLaunchRequest.newBuilder()
                 .setTenant(TEST_TENANT)
-                .setTemplate(MetadataUtil.selectorFor(templateId))
+                .setTemplate(templateSelector(templateId))
                 .setJobType(JobType.IMPORT_DATA);
 
         // The launched job gets the checks of a storage path that depend on the path itself
 
-        expectError(Status.Code.INVALID_ARGUMENT, "is not a supported data file",
-                () -> orchClient.validateLaunch(launch.clone().putPaths("accounts_file", "landing/accounts.txt").build()));
+        expectErrorParts(Status.Code.INVALID_ARGUMENT,
+                () -> orchClient.validateLaunch(launch.clone().putPaths("accounts_file", "landing/accounts.txt").build()),
+                "Argument [accounts_file]: ", "is not a supported data file");
 
         expectError(Status.Code.INVALID_ARGUMENT, "A CSV file has no schema of its own",
                 () -> orchClient.launchJob(launch.clone().putPaths("accounts_file", "landing/accounts.csv").build()));
@@ -450,6 +466,55 @@ public class JobTemplateTest {
         expectError(Status.Code.INVALID_ARGUMENT, "A [IMPORT_DATA] job template cannot have parameter arguments",
                 () -> orchClient.createJobTemplate(templateRequest(template.toBuilder()
                         .putParameters("x", JobTemplateParameter.newBuilder().setTarget("x").build()).build()).build()));
+    }
+
+    @Test @Order(402)
+    void exportTemplate_launched() throws Exception {
+
+        var externalStorageDir = platform.workingDir().resolve("external_storage");
+        Files.createDirectories(externalStorageDir);
+
+        var placement = PlacementTarget.newBuilder()
+                .setDataId(MetadataUtil.selectorFor(inputDataId))
+                .setLocation(ExternalLocation.newBuilder().setStorageKey(EXTERNAL_STORAGE_KEY));
+
+        var template = JobTemplateDefinition.newBuilder()
+                .setJob(JobDefinition.newBuilder()
+                        .setJobType(JobType.EXPORT_DATA)
+                        .setExportData(org.finos.tracdap.metadata.ExportDataJob.newBuilder()
+                                .putPlacements("round_trip", placement.build())
+                                .putPlacements("round_trip_copy", placement.build())))
+                .putPaths("report_file", JobTemplatePath.newBuilder().setTarget("round_trip").build())
+                .putPaths("copy_file", JobTemplatePath.newBuilder().setTarget("round_trip_copy").setOptional(true).build())
+                .build();
+
+        var orchClient = platform.orchClientBlocking();
+        var templateId = orchClient.createJobTemplate(templateRequest(template).build());
+
+        var launch = JobLaunchRequest.newBuilder()
+                .setTenant(TEST_TENANT)
+                .setTemplate(templateSelector(templateId))
+                .setJobType(JobType.EXPORT_DATA)
+                .putPaths("report_file", "template_exports/round_trip.csv")
+                .build();
+
+        var status = orchClient.launchJob(launch);
+        var finalStatus = Helpers.waitForJob(orchClient, TEST_TENANT, status.getJobId());
+        Assertions.assertEquals(JobStatusCode.SUCCEEDED, finalStatus.getStatusCode());
+
+        // The path argument fills its placement, the optional one left out drops its placement from the job
+        var jobTag = readLatest(status.getJobId());
+        var exportData = jobTag.getDefinition().getJob().getExportData();
+
+        Assertions.assertEquals("template_exports/round_trip.csv",
+                exportData.getPlacementsOrThrow("round_trip").getLocation().getStoragePath());
+        Assertions.assertFalse(exportData.containsPlacements("round_trip_copy"));
+        checkTemplate(jobTag, templateId);
+
+        Assertions.assertTrue(Files.exists(externalStorageDir.resolve("template_exports/round_trip.csv")));
+        try (var placed = Files.list(externalStorageDir.resolve("template_exports"))) {
+            Assertions.assertEquals(1, placed.count());
+        }
     }
 
     private static JobTemplateDefinition restrictedTemplate(String frameworkLabel) {
@@ -485,11 +550,15 @@ public class JobTemplateTest {
                 .addTagUpdates(TagUpdate.newBuilder().setAttrName("template_name").setValue(MetadataCodec.encodeValue("Round trip")));
     }
 
+    private static TagSelector templateSelector(TagHeader template) {
+        return MetadataUtil.selectorFor(template, false, true);
+    }
+
     private static JobLaunchRequest.Builder launchRequest(TagHeader template) {
 
         var request = JobLaunchRequest.newBuilder()
                 .setTenant(TEST_TENANT)
-                .setTemplate(MetadataUtil.selectorFor(template))
+                .setTemplate(templateSelector(template))
                 .setJobType(JobType.RUN_MODEL)
                 .putInputs("portfolio", MetadataUtil.selectorFor(inputDataId))
                 .addJobAttrs(TagUpdate.newBuilder().setAttrName("atlas_cycle").setValue(MetadataCodec.encodeValue("2026-11")));
@@ -532,6 +601,23 @@ public class JobTemplateTest {
         }
 
         return results;
+    }
+
+    private static void expectErrorParts(Status.Code expectedCode, Executable call, String... expectedParts) {
+
+        var e = Assertions.assertThrows(StatusRuntimeException.class, call);
+        Assertions.assertEquals(expectedCode, e.getStatus().getCode(), String.valueOf(e.getStatus().getDescription()));
+
+        var trailers = e.getTrailers();
+        var errorDetails = trailers != null ? trailers.get(TRAC_ERROR_DETAILS_KEY) : null;
+
+        var errorMessages = errorDetails != null
+                ? errorDetails.getItemsList().stream().map(TracErrorItem::getDetail).collect(Collectors.toList())
+                : new ArrayList<String>();
+
+        Assertions.assertTrue(
+                errorMessages.stream().anyMatch(msg -> Arrays.stream(expectedParts).allMatch(msg::contains)),
+                "Expected an error with " + Arrays.toString(expectedParts) + ", got " + errorMessages);
     }
 
     private static void expectError(Status.Code expectedCode, String expectedMessage, Executable call) {

@@ -96,7 +96,7 @@ public class JobLaunchConsistencyValidator {
                 JobTemplateInput::getOptional, JobLaunchConsistencyValidator::inputRestriction, kinds, ctx);
 
         ctx = arguments(JLR_MODELS, JobLaunchRequest::getModelsMap, "model", msg.getModelsMap(), template.getModelsMap(),
-                JobTemplateModel::getOptional, JobLaunchConsistencyValidator::modelRestriction, kinds, ctx);
+                arg -> false, JobLaunchConsistencyValidator::modelRestriction, kinds, ctx);
 
         ctx = arguments(JLR_PATHS, JobLaunchRequest::getPathsMap, "path", msg.getPathsMap(), template.getPathsMap(),
                 JobTemplatePath::getOptional, (n, v, a, c) -> c, kinds, ctx);

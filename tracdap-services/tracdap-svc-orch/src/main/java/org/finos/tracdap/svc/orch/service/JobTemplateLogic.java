@@ -17,8 +17,12 @@
 package org.finos.tracdap.svc.orch.service;
 
 import org.finos.tracdap.api.JobLaunchRequest;
+import org.finos.tracdap.common.exception.EConsistencyValidation;
+import org.finos.tracdap.common.exception.EInputValidation;
+import org.finos.tracdap.common.exception.EValidation;
 import org.finos.tracdap.metadata.*;
 
+import java.util.HashMap;
 import java.util.Map;
 
 
@@ -71,13 +75,11 @@ class JobTemplateLogic {
 
                 for (var arg : template.getInputsMap().entrySet()) {
                     var value = request.getInputsMap().get(arg.getKey());
-                    if (value == null && arg.getValue().hasDefaultValue()) value = arg.getValue().getDefaultValue();
                     if (value != null) runFlow.putInputs(arg.getValue().getTarget(), value);
                 }
 
                 for (var arg : template.getModelsMap().entrySet()) {
                     var value = request.getModelsMap().get(arg.getKey());
-                    if (value == null && arg.getValue().hasDefaultValue()) value = arg.getValue().getDefaultValue();
                     if (value != null) runFlow.putModels(arg.getValue().getTarget(), value);
                 }
 
@@ -96,7 +98,6 @@ class JobTemplateLogic {
 
                 for (var arg : template.getInputsMap().entrySet()) {
                     var value = request.getInputsMap().get(arg.getKey());
-                    if (value == null && arg.getValue().hasDefaultValue()) value = arg.getValue().getDefaultValue();
                     if (value != null) runModel.putInputs(arg.getValue().getTarget(), value);
                 }
 
@@ -119,6 +120,92 @@ class JobTemplateLogic {
 
             default:
                 return job;
+        }
+    }
+
+    /**
+     * A validation error on a job launched from a template, with each item about an argument's target
+     * reported against the argument, as named in the launch request.
+     */
+    static EValidation argumentErrors(JobTemplateDefinition template, EValidation error) {
+
+        var details = error.getDetails();
+
+        if (details == null || details.getItemsCount() == 0)
+            return error;
+
+        var targetPaths = targetPaths(template);
+        var mapped = details.toBuilder().clearItems();
+        var anyMapped = false;
+
+        for (var item : details.getItemsList()) {
+
+            var fieldPath = item.getFieldPath().startsWith("job.")
+                    ? item.getFieldPath().substring("job.".length())
+                    : item.getFieldPath();
+
+            var argument = targetPaths.entrySet().stream()
+                    .filter(target -> fieldPath.equals(target.getKey())
+                            || fieldPath.startsWith(target.getKey() + ".")
+                            || fieldPath.startsWith(target.getKey() + "["))
+                    .map(Map.Entry::getValue)
+                    .findFirst();
+
+            if (argument.isPresent()) {
+                anyMapped = true;
+                mapped.addItems(item.toBuilder()
+                        .setFieldPath(argument.get().path)
+                        .setDetail(String.format("Argument [%s]: %s", argument.get().name, item.getDetail())));
+            }
+            else {
+                mapped.addItems(item);
+            }
+        }
+
+        if (!anyMapped)
+            return error;
+
+        if (error instanceof EInputValidation)
+            return new EInputValidation(error.getMessage(), mapped.build());
+
+        if (error instanceof EConsistencyValidation)
+            return new EConsistencyValidation(error.getMessage(), mapped.build());
+
+        return error;
+    }
+
+    private static Map<String, ArgumentRef> targetPaths(JobTemplateDefinition template) {
+
+        var paths = new HashMap<String, ArgumentRef>();
+        var jobType = template.getJob().getJobType();
+
+        var runPrefix = jobType == JobType.RUN_FLOW ? "runFlow" : "runModel";
+
+        template.getParametersMap().forEach((name, arg) -> paths.put(
+                runPrefix + ".parameters[" + arg.getTarget() + "]", new ArgumentRef(name, "parameters[" + name + "]")));
+
+        template.getInputsMap().forEach((name, arg) -> paths.put(
+                runPrefix + ".inputs[" + arg.getTarget() + "]", new ArgumentRef(name, "inputs[" + name + "]")));
+
+        template.getModelsMap().forEach((name, arg) -> paths.put(
+                "runFlow.models[" + arg.getTarget() + "]", new ArgumentRef(name, "models[" + name + "]")));
+
+        var pathPrefix = jobType == JobType.IMPORT_DATA ? "importData.captures" : "exportData.placements";
+
+        template.getPathsMap().forEach((name, arg) -> paths.put(
+                pathPrefix + "[" + arg.getTarget() + "]", new ArgumentRef(name, "paths[" + name + "]")));
+
+        return paths;
+    }
+
+    private static class ArgumentRef {
+
+        final String name;
+        final String path;
+
+        ArgumentRef(String name, String path) {
+            this.name = name;
+            this.path = path;
         }
     }
 

@@ -101,6 +101,9 @@ class JobTemplateApiValidatorTest {
 
             var wrongType = launch().setTemplate(selector(ObjectType.FLOW)).build();
             expectError(wrongType, method, "Wrong object type");
+
+            var fixedTag = launch().setTemplate(selector(ObjectType.JOB_TEMPLATE).toBuilder().setTagVersion(1)).build();
+            expectError(fixedTag, method, "must refer to the latest tag version");
         }
     }
 

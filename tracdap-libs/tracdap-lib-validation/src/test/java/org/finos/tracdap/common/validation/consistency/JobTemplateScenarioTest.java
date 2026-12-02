@@ -80,9 +80,7 @@ class JobTemplateScenarioTest {
 
         // Everything an argument
 
-        var declared = scenario.flow().getParametersCount() > 0 && scenario.flow().getNodesMap().entrySet().stream()
-                .filter(node -> node.getValue().getNodeType() == FlowNodeType.INPUT_NODE)
-                .allMatch(node -> scenario.flow().containsInputs(node.getKey()));
+        var declared = JobTemplateConsistencyValidator.declaresInputs(scenario.flow());
 
         var arguments = argumentTemplate(jobDef, declared);
         validator.validateFixedObject(templateObject(arguments));

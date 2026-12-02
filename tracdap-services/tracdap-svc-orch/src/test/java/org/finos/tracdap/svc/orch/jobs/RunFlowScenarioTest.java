@@ -65,7 +65,8 @@ public class RunFlowScenarioTest {
     private static final String MODEL_LOG_LINE = "Scenario model [%s] ran";
 
     private static final String CONTEXT_SCENARIO = "chain";
-    private static final String TEMPLATE_SCENARIO = "declared_full";
+    // Arguments for every input, parameter and (in a flow that declares its inputs) model; an optional input left out
+    private static final List<String> TEMPLATE_SCENARIOS = List.of("declared_full", "type_only", "dynamic_optional");
 
     private static final Set<JobStatusCode> COMPLETED_STATES = Set.of(
             JobStatusCode.SUCCEEDED, JobStatusCode.FAILED, JobStatusCode.CANCELLED);
@@ -148,22 +149,35 @@ public class RunFlowScenarioTest {
         checkContext(result.getLogFileId(), contextId, "part_a");
     }
 
-    @Test
-    @Timeout(value = 5, unit = TimeUnit.MINUTES)
-    void scenarioLaunchedFromTemplate() throws Exception {
+    static List<String> templateScenarios() {
+        return TEMPLATE_SCENARIOS;
+    }
 
-        var scenario = FlowScenario.load(platform.tracRepoDir(), TEMPLATE_SCENARIO);
+    @ParameterizedTest
+    @MethodSource("templateScenarios")
+    @Timeout(value = 5, unit = TimeUnit.MINUTES)
+    void scenarioLaunchedFromTemplate(String scenarioName) throws Exception {
+
+        var scenario = FlowScenario.load(platform.tracRepoDir(), scenarioName);
 
         var flowId = createFlow(scenario);
         var models = importModels(scenario);
         var inputs = loadInputs(scenario);
 
-        // Every model, input and parameter is an argument, filled at launch with the scenario's values
+        var flow = scenario.flow();
+        var inputNodes = flow.getNodesMap().entrySet().stream()
+                .filter(node -> node.getValue().getNodeType() == FlowNodeType.INPUT_NODE)
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+
+        var modelArguments = inputNodes.stream().allMatch(flow::containsInputs);
+
+        var runFlow = RunFlowJob.newBuilder().setFlow(MetadataUtil.selectorFor(flowId));
 
         var template = JobTemplateDefinition.newBuilder()
                 .setJob(JobDefinition.newBuilder()
                         .setJobType(JobType.RUN_FLOW)
-                        .setRunFlow(RunFlowJob.newBuilder().setFlow(MetadataUtil.selectorFor(flowId))));
+                        .setRunFlow(runFlow));
 
         var launch = JobLaunchRequest.newBuilder()
                 .setTenant(TEST_TENANT)
@@ -175,14 +189,24 @@ public class RunFlowScenarioTest {
         });
 
         models.forEach((node, id) -> {
-            template.putModels(node + "_model", JobTemplateModel.newBuilder().setTarget(node).build());
-            launch.putModels(node + "_model", MetadataUtil.selectorFor(id));
+            if (modelArguments) {
+                template.putModels(node + "_model", JobTemplateModel.newBuilder().setTarget(node).build());
+                launch.putModels(node + "_model", MetadataUtil.selectorFor(id));
+            }
+            else {
+                runFlow.putModels(node, MetadataUtil.selectorFor(id));
+            }
         });
 
         inputs.forEach((input, id) -> {
             template.putInputs(input, JobTemplateInput.newBuilder().setTarget(input).build());
             launch.putInputs(input, MetadataUtil.selectorFor(id));
         });
+
+        inputNodes.stream().filter(input -> !inputs.containsKey(input)).forEach(input ->
+                template.putInputs(input, JobTemplateInput.newBuilder().setTarget(input).setOptional(true).build()));
+
+        template.getJobBuilder().setRunFlow(runFlow);
 
         var templateId = platform.orchClientBlocking().createJobTemplate(MetadataWriteRequest.newBuilder()
                 .setTenant(TEST_TENANT)
@@ -192,10 +216,18 @@ public class RunFlowScenarioTest {
                         .setJobTemplate(template))
                 .build());
 
-        launch.setTemplate(MetadataUtil.selectorFor(templateId));
+        launch.setTemplate(MetadataUtil.selectorFor(templateId, false, true));
 
         var jobId = platform.orchClientBlocking().launchJob(launch.build()).getJobId();
         var result = checkResult(scenario, jobId, 1);
+
+        var launchedJob = platform.metaClientBlocking().readObject(MetadataReadRequest.newBuilder()
+                .setTenant(TEST_TENANT)
+                .setSelector(MetadataUtil.selectorFor(jobId))
+                .build()).getDefinition().getJob().getRunFlow();
+
+        for (var input : inputNodes)
+            Assertions.assertEquals(inputs.containsKey(input), launchedJob.containsInputs(input), input);
 
         for (var output : result.getOutputsMap().values()) {
 

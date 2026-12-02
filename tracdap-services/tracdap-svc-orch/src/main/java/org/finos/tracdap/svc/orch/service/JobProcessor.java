@@ -123,18 +123,17 @@ public class JobProcessor {
     }
 
     /**
-     * Build the job launched from a template, as a job request, ready for {@link #newJob(JobRequest, GrpcClientState)}.
+     * Build and validate the job launched from a template, ready to submit.
      *
-     * <p>The arguments are checked against the template, then the built job is checked as a job request would be,
-     * before the template is recorded on it.</p>
+     * <p>The arguments are checked against the template, then the built job is checked as a submitted job is,
+     * with errors about an argument's target reported against the argument.</p>
      */
-    public JobRequest buildLaunchRequest(JobLaunchRequest request, GrpcClientState clientState) {
+    public JobState prepareLaunch(JobLaunchRequest request, GrpcClientState clientState) {
 
         var jobState = clientCallState(request.getTenant(), clientState);
         var client = lifecycle.configureClient(metaClient, jobState);
 
-        // The template's current tag applies to every launch, whatever tag the request names
-        var templateSelector = request.getTemplate().toBuilder().setLatestTag(true).build();
+        var templateSelector = request.getTemplate();
 
         Tag templateTag;
 
@@ -160,7 +159,7 @@ public class JobProcessor {
                 Map.of(MetadataUtil.objectKey(templateTag.getHeader()), templateTag.getDefinition()),
                 Map.of());
 
-        validator.validateConsistency(request.toBuilder().setTemplate(templateSelector).build(), bundle, ResourceBundle.empty());
+        validator.validateConsistency(request, bundle, ResourceBundle.empty());
 
         var template = templateTag.getDefinition().getJobTemplate();
         var job = JobTemplateLogic.buildJob(template, request);
@@ -171,11 +170,19 @@ public class JobProcessor {
                 .addAllJobAttrs(request.getJobAttrsList())
                 .build();
 
-        validator.validateFixedMethod(jobRequest, SUBMIT_JOB_METHOD);
+        try {
 
-        return jobRequest.toBuilder()
-                .setJob(job.toBuilder().setTemplate(templateSelector))
-                .build();
+            validator.validateFixedMethod(jobRequest, SUBMIT_JOB_METHOD);
+
+            var launchRequest = jobRequest.toBuilder()
+                    .setJob(job.toBuilder().setTemplate(templateSelector))
+                    .build();
+
+            return assembleAndValidate(newJob(launchRequest, clientState));
+        }
+        catch (EValidation e) {
+            throw JobTemplateLogic.argumentErrors(template, e);
+        }
     }
 
     /**
@@ -201,17 +208,6 @@ public class JobProcessor {
         try {
 
             jobState = lifecycle.loadMetadata(jobState);
-
-            var defaults = new ArrayList<TagSelector>();
-            template.getInputsMap().values().stream()
-                    .filter(JobTemplateInput::hasDefaultValue)
-                    .forEach(arg -> defaults.add(arg.getDefaultValue()));
-            template.getModelsMap().values().stream()
-                    .filter(JobTemplateModel::hasDefaultValue)
-                    .forEach(arg -> defaults.add(arg.getDefaultValue()));
-
-            if (!defaults.isEmpty())
-                jobState = lifecycle.loadMetadata(jobState, defaults);
 
             for (var arg : template.getInputsMap().values())
                 if (arg.hasObjectId())

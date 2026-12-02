@@ -176,9 +176,7 @@ public class TracOrchestratorApi extends TracOrchestratorApiGrpc.TracOrchestrato
     private JobStatus validateLaunchImpl(JobLaunchRequest request) {
 
         var clientConfig = commonConcerns.prepareClientCall(Context.current());
-        var jobRequest = jobProcessor.buildLaunchRequest(request, clientConfig);
-        var jobState = jobProcessor.newJob(jobRequest, clientConfig);
-        var assembled = jobProcessor.assembleAndValidate(jobState);
+        var assembled = jobProcessor.prepareLaunch(request, clientConfig);
 
         return jobProcessor.getStatus(assembled);
     }
@@ -186,9 +184,7 @@ public class TracOrchestratorApi extends TracOrchestratorApiGrpc.TracOrchestrato
     private JobStatus launchJobImpl(JobLaunchRequest request) {
 
         var clientConfig = commonConcerns.prepareClientCall(Context.current());
-        var jobRequest = jobProcessor.buildLaunchRequest(request, clientConfig);
-        var jobState = jobProcessor.newJob(jobRequest, clientConfig);
-        var assembled = jobProcessor.assembleAndValidate(jobState);
+        var assembled = jobProcessor.prepareLaunch(request, clientConfig);
         var cached = jobManager.addNewJob(assembled);
 
         return jobProcessor.getStatus(cached);

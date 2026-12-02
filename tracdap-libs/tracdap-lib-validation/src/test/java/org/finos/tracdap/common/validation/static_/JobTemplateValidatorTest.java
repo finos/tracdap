@@ -304,30 +304,6 @@ class JobTemplateValidatorTest {
     }
 
     @Test
-    void arguments_defaultOnRequiredArgumentRefused() {
-
-        var template = runFlowTemplate()
-                .putInputs("extra", JobTemplateInput.newBuilder().setTarget("extra")
-                .setDefaultValue(selector(ObjectType.DATA)).build());
-
-        expectError(template, "unless the argument is optional");
-    }
-
-    @Test
-    void arguments_defaultWrongKindOrLatestRefused() {
-
-        var wrongKind = runFlowTemplate()
-                .putInputs("extra", JobTemplateInput.newBuilder().setTarget("extra").setOptional(true)
-                .setDefaultValue(selector(ObjectType.MODEL)).build());
-        expectError(wrongKind, "Wrong object type");
-
-        var latestDefault = runFlowTemplate()
-                .putModels("extra", JobTemplateModel.newBuilder().setTarget("model_c").setOptional(true)
-                .setDefaultValue(latest(ObjectType.MODEL)).build());
-        expectError(latestDefault, "explicit");
-    }
-
-    @Test
     void arguments_restriction() {
 
         var objectId = UUID.randomUUID().toString();
@@ -339,11 +315,6 @@ class JobTemplateValidatorTest {
         var badId = runFlowTemplate()
                 .putInputs("extra", JobTemplateInput.newBuilder().setTarget("extra").setObjectId("not_a_uuid").build());
         expectError(badId, "not_a_uuid");
-
-        var defaultElsewhere = runFlowTemplate()
-                .putInputs("extra", JobTemplateInput.newBuilder().setTarget("extra").setObjectId(objectId)
-                .setOptional(true).setDefaultValue(selector(ObjectType.DATA)).build());
-        expectError(defaultElsewhere, "must be a version of the restricted object");
     }
 
     @Test
