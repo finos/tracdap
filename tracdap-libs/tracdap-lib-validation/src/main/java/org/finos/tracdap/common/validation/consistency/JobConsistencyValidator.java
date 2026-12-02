@@ -234,7 +234,7 @@ public class JobConsistencyValidator {
         return ctx;
     }
 
-    private static ValidationContext runFlowExportStorage(RunFlowJob job, GraphSection<NodeMetadata> graph, ValidationContext ctx) {
+    static ValidationContext runFlowExportStorage(RunFlowJob job, GraphSection<NodeMetadata> graph, ValidationContext ctx) {
 
         var hasExportModelNode = graph.nodes().values().stream()
                 .anyMatch(node -> isExportModelNode(node.payload().flowNode()));
@@ -271,7 +271,7 @@ public class JobConsistencyValidator {
                 .pop();
     }
 
-    private static ValidationContext placementTargets(Map<String, PlacementTarget> placements, ValidationContext ctx) {
+    static ValidationContext placementTargets(Map<String, PlacementTarget> placements, ValidationContext ctx) {
 
         for (var placement : placements.entrySet())
             ctx = placementTarget(placement.getKey(), placement.getValue(), ctx);
@@ -304,7 +304,7 @@ public class JobConsistencyValidator {
     }
 
     @SuppressWarnings("unchecked")
-    private static ValidationContext captureSources(Map<String, CaptureSource> captures, ValidationContext ctx) {
+    static ValidationContext captureSources(Map<String, CaptureSource> captures, ValidationContext ctx) {
 
         for (var capture : captures.entrySet()) {
 
@@ -367,7 +367,7 @@ public class JobConsistencyValidator {
         return ctx;
     }
 
-    private static ValidationContext flowAvailable(TagSelector flowSelector, ValidationContext ctx) {
+    static ValidationContext flowAvailable(TagSelector flowSelector, ValidationContext ctx) {
 
         var flowObj = ctx.getMetadataBundle().getObject(flowSelector);
 
@@ -429,7 +429,7 @@ public class JobConsistencyValidator {
                 inputSelectors, inputNodes, ctx);
     }
 
-    private static boolean allowOptionalFlowInputs(Node<NodeMetadata> node) {
+    static boolean allowOptionalFlowInputs(Node<NodeMetadata> node) {
 
         var inputSchema = node.payload().modelInputSchema();
 
@@ -445,7 +445,7 @@ public class JobConsistencyValidator {
                 inputSelectors, requiredInputs, ctx);
     }
 
-    private static boolean allowOptionalModelInputs(ModelInputSchema inputSchema) {
+    static boolean allowOptionalModelInputs(ModelInputSchema inputSchema) {
 
         // Allow missing inputs if there is an input schema with the optional flag set to true
         return inputSchema != null && inputSchema.getOptional();
@@ -489,7 +489,7 @@ public class JobConsistencyValidator {
         return ctx;
     }
 
-    private static ValidationContext runFlowPerOutputAttrs(Map<String, TagUpdateList> perOutputAttrs, GraphSection<NodeMetadata> graph, ValidationContext ctx) {
+    static ValidationContext runFlowPerOutputAttrs(Map<String, TagUpdateList> perOutputAttrs, GraphSection<NodeMetadata> graph, ValidationContext ctx) {
 
         var outputNodes = graph.nodes().values().stream()
                 .filter(node -> node.payload().flowNode().getNodeType() == FlowNodeType.OUTPUT_NODE)
@@ -500,14 +500,14 @@ public class JobConsistencyValidator {
                 perOutputAttrs, outputNodes, ctx);
     }
 
-    private static ValidationContext runModelPerOutputAttrs(Map<String, TagUpdateList> perOutputAttrs, Map<String, ModelOutputSchema> modelOutputs, ValidationContext ctx) {
+    static ValidationContext runModelPerOutputAttrs(Map<String, TagUpdateList> perOutputAttrs, Map<String, ModelOutputSchema> modelOutputs, ValidationContext ctx) {
 
         return alignedMapValidation(
                 "output", (outputName, attrs, outputSchema, itemCtx) -> itemCtx, true,
                 perOutputAttrs, modelOutputs, ctx);
     }
 
-    private static ValidationContext runFlowResources(Map<String, String> resourceMapping, GraphSection<NodeMetadata> graph, ValidationContext ctx) {
+    static ValidationContext runFlowResources(Map<String, String> resourceMapping, GraphSection<NodeMetadata> graph, ValidationContext ctx) {
 
         var resourceNodes = graph.nodes().values().stream()
                 .filter(node -> node.payload().flowNode().getNodeType() == FlowNodeType.RESOURCE_NODE)
@@ -518,7 +518,7 @@ public class JobConsistencyValidator {
                 resourceMapping, resourceNodes, ctx);
     }
 
-    private static ValidationContext runModelResources(Map<String, String> resourceMapping, Map<String, ModelResource> requiredResources, ValidationContext ctx) {
+    static ValidationContext runModelResources(Map<String, String> resourceMapping, Map<String, ModelResource> requiredResources, ValidationContext ctx) {
 
         return alignedMapValidation(
                 "resource", JobConsistencyValidator::resourceMatchesSchema, false,
@@ -537,7 +537,7 @@ public class JobConsistencyValidator {
     }
 
     // Model comes from the job definition
-    private static ValidationContext modelMatchesFlow(
+    static ValidationContext modelMatchesFlow(
             String modelName, TagSelector modelSelector,
             Node<NodeMetadata> modelNode, GraphSection<NodeMetadata> graph,
             ValidationContext ctx) {
@@ -547,7 +547,7 @@ public class JobConsistencyValidator {
 
 
     // Param comes from the job definition
-    private static ValidationContext paramMatchesSchema(String paramName, Value paramValue, Node<NodeMetadata> paramNode, ValidationContext ctx) {
+    static ValidationContext paramMatchesSchema(String paramName, Value paramValue, Node<NodeMetadata> paramNode, ValidationContext ctx) {
 
         // Do not attempt to check param type if type inference failed
         if (paramNode.payload().modelParameter() == null)
@@ -557,7 +557,7 @@ public class JobConsistencyValidator {
     }
 
     // Param comes from the job definition
-    private static ValidationContext paramMatchesSchema(String paramName, Value paramValue, ModelParameter paramDef, ValidationContext ctx) {
+    static ValidationContext paramMatchesSchema(String paramName, Value paramValue, ModelParameter paramDef, ValidationContext ctx) {
 
         var paramType = TypeSystem.descriptor(paramValue);
         var requiredType = paramDef.getParamType();
@@ -637,7 +637,7 @@ public class JobConsistencyValidator {
 
 
     // Input comes from the job definition
-    private static ValidationContext inputMatchesSchema(String inputName, TagSelector inputSelector, Node<NodeMetadata> inputNode, ValidationContext ctx) {
+    static ValidationContext inputMatchesSchema(String inputName, TagSelector inputSelector, Node<NodeMetadata> inputNode, ValidationContext ctx) {
 
         if (inputNode.payload().modelInputSchema() == null)
             return ctx.error("Type inference failed for input [" + inputName + "]");
@@ -646,7 +646,7 @@ public class JobConsistencyValidator {
     }
 
     // Input comes from the job definition
-    private static ValidationContext inputMatchesSchema(String inputName, TagSelector inputSelector, ModelInputSchema inputDef, ValidationContext ctx) {
+    static ValidationContext inputMatchesSchema(String inputName, TagSelector inputSelector, ModelInputSchema inputDef, ValidationContext ctx) {
 
         var inputObject = ctx.getMetadataBundle().getObject(inputSelector);
 
@@ -1260,7 +1260,7 @@ public class JobConsistencyValidator {
         return ctx;
     }
 
-    private static ValidationContext outputNode(String outputName, Node<NodeMetadata> node, GraphSection<NodeMetadata> graph, ValidationContext ctx) {
+    static ValidationContext outputNode(String outputName, Node<NodeMetadata> node, GraphSection<NodeMetadata> graph, ValidationContext ctx) {
 
         var sourceSocket = node.dependencies().get(SocketId.SINGLE_INPUT);
 
@@ -1401,7 +1401,7 @@ public class JobConsistencyValidator {
         }
     }
 
-    private static GraphBuilder.ErrorHandler graphErrorHandler(ValidationContext ctx) {
+    static GraphBuilder.ErrorHandler graphErrorHandler(ValidationContext ctx) {
 
         return (nodeId, detail) -> graphErrorHandler(detail, ctx);
     }

@@ -29,8 +29,10 @@ import org.finos.tracdap.common.config.ConfigParser;
 import org.finos.tracdap.common.exception.*;
 import org.finos.tracdap.common.grpc.RequestMetadata;
 import org.finos.tracdap.common.grpc.UserMetadata;
+import org.finos.tracdap.common.metadata.MetadataBundle;
 import org.finos.tracdap.common.metadata.MetadataCodec;
 import org.finos.tracdap.common.metadata.MetadataUtil;
+import org.finos.tracdap.common.metadata.ResourceBundle;
 import org.finos.tracdap.common.middleware.GrpcClientState;
 import org.finos.tracdap.common.middleware.GrpcConcern;
 import org.finos.tracdap.common.plugin.PluginRegistry;
@@ -38,12 +40,12 @@ import org.finos.tracdap.common.service.IJobValidationHook;
 import org.finos.tracdap.common.service.JobValidation;
 import org.finos.tracdap.common.service.TenantConfigManager;
 import org.finos.tracdap.common.validation.Validator;
+import org.finos.tracdap.common.validation.consistency.JobTemplateConsistencyValidator;
 import org.finos.tracdap.config.JobResult;
 import org.finos.tracdap.config.PlatformConfig;
-import org.finos.tracdap.metadata.JobStatusCode;
-import org.finos.tracdap.metadata.ObjectType;
-import org.finos.tracdap.metadata.TagUpdate;
+import org.finos.tracdap.metadata.*;
 
+import com.google.protobuf.Descriptors;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -54,11 +56,20 @@ import org.slf4j.LoggerFactory;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.finos.tracdap.common.metadata.MetadataConstants.TRAC_JOB_STATUS_ATTR;
 
 
 public class JobProcessor {
+
+    private static final Descriptors.MethodDescriptor SUBMIT_JOB_METHOD = OrchestratorServiceProto.getDescriptor()
+            .findServiceByName("TracOrchestratorApi")
+            .findMethodByName("submitJob");
+
+    private static final Descriptors.MethodDescriptor VALIDATE_JOB_METHOD = OrchestratorServiceProto.getDescriptor()
+            .findServiceByName("TracOrchestratorApi")
+            .findMethodByName("validateJob");
 
     private final Logger log = LoggerFactory.getLogger(getClass());
 
@@ -107,6 +118,166 @@ public class JobProcessor {
         jobState.userMetadata = UserMetadata.get(Context.current());
 
         jobState.tracStatus = JobStatusCode.PREPARING;
+
+        return jobState;
+    }
+
+    /**
+     * Build the job launched from a template, as a job request, ready for {@link #newJob(JobRequest, GrpcClientState)}.
+     *
+     * <p>The arguments are checked against the template, then the built job is checked as a job request would be,
+     * before the template is recorded on it.</p>
+     */
+    public JobRequest buildLaunchRequest(JobLaunchRequest request, GrpcClientState clientState) {
+
+        var jobState = clientCallState(request.getTenant(), clientState);
+        var client = lifecycle.configureClient(metaClient, jobState);
+
+        Tag templateTag;
+
+        try {
+            templateTag = client.readObject(MetadataReadRequest.newBuilder()
+                    .setTenant(request.getTenant())
+                    .setSelector(request.getTemplate())
+                    .build());
+        }
+        catch (StatusRuntimeException e) {
+
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                var message = String.format("Job template not found: [%s]", MetadataUtil.objectKey(request.getTemplate()));
+                throw new EConsistencyValidation(message);
+            }
+
+            throw e;
+        }
+
+        var templateKey = MetadataUtil.objectKey(request.getTemplate());
+        var bundle = new MetadataBundle(
+                Map.of(templateKey, templateTag.getHeader()),
+                Map.of(MetadataUtil.objectKey(templateTag.getHeader()), templateTag.getDefinition()),
+                Map.of());
+
+        validator.validateConsistency(request, bundle, ResourceBundle.empty());
+
+        var template = templateTag.getDefinition().getJobTemplate();
+        var job = JobTemplateLogic.buildJob(template, request);
+
+        var jobRequest = JobRequest.newBuilder()
+                .setTenant(request.getTenant())
+                .setJob(job)
+                .addAllJobAttrs(request.getJobAttrsList())
+                .build();
+
+        validator.validateFixedMethod(jobRequest, SUBMIT_JOB_METHOD);
+
+        return jobRequest.toBuilder()
+                .setJob(job.toBuilder().setTemplate(request.getTemplate()))
+                .build();
+    }
+
+    /**
+     * Validate a job template and save it, as a new object or a new version.
+     */
+    public TagHeader saveJobTemplate(MetadataWriteRequest request, boolean isUpdate, GrpcClientState clientState) {
+
+        var template = request.getDefinition().getJobTemplate();
+
+        // The fields of the job are checked as for a job request, with the path arguments filled in
+
+        var staticCheck = JobRequest.newBuilder()
+                .setTenant(request.getTenant())
+                .setJob(JobTemplateLogic.staticCheckJob(template))
+                .build();
+
+        validator.validateFixedMethod(staticCheck, VALIDATE_JOB_METHOD);
+
+        var jobState = clientCallState(request.getTenant(), clientState);
+        jobState.jobType = template.getJob().getJobType();
+        jobState.definition = template.getJob();
+
+        try {
+
+            jobState = lifecycle.loadMetadata(jobState);
+
+            var defaults = new ArrayList<TagSelector>();
+            template.getInputsMap().values().stream()
+                    .filter(JobTemplateInput::hasDefaultValue)
+                    .forEach(arg -> defaults.add(arg.getDefaultValue()));
+            template.getModelsMap().values().stream()
+                    .filter(JobTemplateModel::hasDefaultValue)
+                    .forEach(arg -> defaults.add(arg.getDefaultValue()));
+
+            if (!defaults.isEmpty())
+                jobState = lifecycle.loadMetadata(jobState, defaults);
+
+            for (var arg : template.getInputsMap().values())
+                if (arg.hasObjectId())
+                    loadRestrictedObject(jobState, arg.getObjectId(), JobTemplateConsistencyValidator.inputTypes());
+
+            for (var arg : template.getModelsMap().values())
+                if (arg.hasObjectId())
+                    loadRestrictedObject(jobState, arg.getObjectId(), List.of(ObjectType.MODEL));
+
+            jobState = lifecycle.loadResources(jobState);
+        }
+        catch (StatusRuntimeException e) {
+
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND)
+                throw new EConsistencyValidation("One or more items used in this job template could not be found");
+
+            throw e;
+        }
+
+        validator.validateConsistency(template, jobState.metadata, jobState.resources);
+
+        var client = lifecycle.configureClient(metaClient, jobState);
+
+        return isUpdate
+                ? client.updateObject(request)
+                : client.createObject(request);
+    }
+
+    // A restricted object is checked at its latest version, under whichever of its possible types it has
+    private void loadRestrictedObject(JobState jobState, String objectId, List<ObjectType> objectTypes) {
+
+        var client = lifecycle.configureClient(metaClient, jobState);
+
+        for (var selector : JobTemplateConsistencyValidator.restrictedObjectSelectors(objectId, objectTypes)) {
+
+            try {
+
+                var tag = client.readObject(MetadataReadRequest.newBuilder()
+                        .setTenant(jobState.tenant)
+                        .setSelector(selector)
+                        .build());
+
+                var objectKey = MetadataUtil.objectKey(tag.getHeader());
+
+                jobState.metadata.addToBundle(
+                        Map.of(MetadataUtil.objectKey(selector), tag.getHeader()),
+                        Map.of(objectKey, tag.getDefinition()),
+                        Map.of(objectKey, tag.toBuilder().clearDefinition().build()));
+
+                return;
+            }
+            catch (StatusRuntimeException e) {
+
+                var code = e.getStatus().getCode();
+
+                if (code != Status.Code.NOT_FOUND && code != Status.Code.FAILED_PRECONDITION)
+                    throw e;
+            }
+        }
+    }
+
+    private JobState clientCallState(String tenant, GrpcClientState clientState) {
+
+        var jobState = new JobState();
+
+        jobState.tenant = tenant;
+        jobState.clientState = clientState;
+        jobState.requestMetadata = RequestMetadata.get(Context.current());
+        jobState.userMetadata = UserMetadata.get(Context.current());
 
         return jobState;
     }

@@ -291,6 +291,7 @@ public class ObjectUpdateLogic {
             case MODEL: return structuredModelAttrs(tracObject.getModel());
             case JOB: return structuredJobAttrs(tracObject.getJob());
             case CUSTOM: return structuredCustomAttrs(tracObject.getCustom());
+            case JOB_TEMPLATE: return structuredJobTemplateAttrs(tracObject.getJobTemplate());
 
             default:
                 return List.of();
@@ -436,7 +437,25 @@ public class ObjectUpdateLogic {
         if (tracJob.hasContext())
             jobAttrs.addAll(jobContextAttrs(tracJob));
 
+        if (tracJob.hasTemplate())
+            jobAttrs.addAll(jobTemplateAttrs(tracJob));
+
         return jobAttrs;
+    }
+
+    private static List<TagUpdate> jobTemplateAttrs(JobDefinition tracJob) {
+
+        var template = tracJob.getTemplate();
+
+        return List.of(
+                TagUpdate.newBuilder()
+                        .setAttrName(MetadataConstants.TRAC_JOB_TEMPLATE_ATTR)
+                        .setValue(MetadataCodec.encodeValue(template.getObjectId()))
+                        .build(),
+                TagUpdate.newBuilder()
+                        .setAttrName(MetadataConstants.TRAC_JOB_TEMPLATE_VERSION_ATTR)
+                        .setValue(MetadataCodec.encodeValue(template.getObjectVersion()))
+                        .build());
     }
 
     private static List<TagUpdate> jobContextAttrs(JobDefinition tracJob) {
@@ -469,6 +488,14 @@ public class ObjectUpdateLogic {
         return List.of(TagUpdate.newBuilder()
                 .setAttrName(MetadataConstants.TRAC_CUSTOM_SCHEMA_TYPE_ATTR)
                 .setValue(MetadataCodec.encodeValue(tracCustom.getCustomSchemaType()))
+                .build());
+    }
+
+    public static List<TagUpdate> structuredJobTemplateAttrs(JobTemplateDefinition tracTemplate) {
+
+        return List.of(TagUpdate.newBuilder()
+                .setAttrName(MetadataConstants.TRAC_TEMPLATE_JOB_TYPE_ATTR)
+                .setValue(MetadataCodec.encodeValue(tracTemplate.getJob().getJobType().name()))
                 .build());
     }
 }

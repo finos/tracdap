@@ -614,7 +614,7 @@ abstract class MetadataWriteApiTest {
     // Versioned types, as listed in MetadataConstants.VERSIONED_OBJECT_TYPES
     @ParameterizedTest
     @EnumSource(value = ObjectType.class, mode = EnumSource.Mode.INCLUDE,
-                names = {"DATA", "FILE", "STORAGE", "SCHEMA", "CUSTOM", "MODEL", "FLOW", "CONFIG", "RESOURCE"})
+                names = {"DATA", "FILE", "STORAGE", "SCHEMA", "CUSTOM", "MODEL", "FLOW", "CONFIG", "RESOURCE", "JOB_TEMPLATE"})
     void updateObject_internalTypesOk(ObjectType objectType) {
 
         updateObject_ok(objectType, request -> internalApi.updateObject(request));
@@ -622,7 +622,7 @@ abstract class MetadataWriteApiTest {
 
     @ParameterizedTest
     @EnumSource(value = ObjectType.class, mode = EnumSource.Mode.INCLUDE,
-            names = {"DATA", "FILE", "STORAGE", "SCHEMA", "CUSTOM", "MODEL","RESOURCE"})
+            names = {"DATA", "FILE", "STORAGE", "SCHEMA", "CUSTOM", "MODEL","RESOURCE", "JOB_TEMPLATE"})
     void updateObject_internalTypesBadVersion(ObjectType objectType) {
 
         // NOTE: Object type CONFIG can be added here when other configType options are added
@@ -681,7 +681,7 @@ abstract class MetadataWriteApiTest {
     // Versioned types that are not publicly writable
     @ParameterizedTest
     @EnumSource(value = ObjectType.class, mode = EnumSource.Mode.INCLUDE,
-                names = {"DATA", "FILE", "STORAGE", "MODEL", "CONFIG", "RESOURCE"})
+                names = {"DATA", "FILE", "STORAGE", "MODEL", "CONFIG", "RESOURCE", "JOB_TEMPLATE"})
     void updateObject_publicTypesNotAllowed(ObjectType objectType) {
 
         var v1SavedTag = updateObject_prepareV1(objectType);
@@ -705,7 +705,7 @@ abstract class MetadataWriteApiTest {
     @EnumSource(value = ObjectType.class, mode = EnumSource.Mode.EXCLUDE,
                 names = {"OBJECT_TYPE_NOT_SET", "UNRECOGNIZED",
                         "DATA", "FILE", "STORAGE", "SCHEMA", "CUSTOM",
-                        "MODEL", "FLOW", "CONFIG", "RESOURCE"})
+                        "MODEL", "FLOW", "CONFIG", "RESOURCE", "JOB_TEMPLATE"})
     void updateObject_versionsNotSupported(ObjectType objectType) {
 
         var v1SavedTag = updateObject_prepareV1(objectType);

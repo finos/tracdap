@@ -33,6 +33,7 @@ import "tracdap/metadata/custom.proto";
 import "tracdap/metadata/storage.proto";
 import "tracdap/metadata/config.proto";
 import "tracdap/metadata/resource.proto";
+import "tracdap/metadata/job_template.proto";
 
 
 /**
@@ -84,6 +85,7 @@ message ObjectDefinition {
         ResourceDefinition resource = 12;
         CredentialDefinition credential = 13;
         IdentityDefinition identity = 14;
+        JobTemplateDefinition jobTemplate = 15;
     }
 
     map<string, Value> objectProps = 100;

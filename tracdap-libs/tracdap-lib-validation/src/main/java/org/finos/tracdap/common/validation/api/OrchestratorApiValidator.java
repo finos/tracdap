@@ -26,6 +26,8 @@ import org.finos.tracdap.metadata.*;
 
 import com.google.protobuf.Descriptors;
 
+import java.util.List;
+
 import static org.finos.tracdap.common.validation.core.ValidatorUtils.field;
 
 
@@ -37,6 +39,19 @@ public class OrchestratorApiValidator {
     private static final Descriptors.FieldDescriptor JR_JOB;
     private static final Descriptors.FieldDescriptor JR_JOB_ATTRS;
 
+    private static final Descriptors.Descriptor JOB_LAUNCH_REQUEST;
+    private static final Descriptors.FieldDescriptor JLR_TENANT;
+    private static final Descriptors.FieldDescriptor JLR_TEMPLATE;
+    private static final Descriptors.FieldDescriptor JLR_JOB_TYPE;
+    private static final Descriptors.FieldDescriptor JLR_PARAMETERS;
+    private static final Descriptors.FieldDescriptor JLR_INPUTS;
+    private static final Descriptors.FieldDescriptor JLR_MODELS;
+    private static final Descriptors.FieldDescriptor JLR_PATHS;
+    private static final Descriptors.FieldDescriptor JLR_JOB_ATTRS;
+
+    private static final Descriptors.Descriptor METADATA_WRITE_REQUEST;
+    private static final Descriptors.FieldDescriptor MWR_OBJECT_TYPE;
+
     private static final Descriptors.Descriptor JOB_STATUS_REQUEST;
     private static final Descriptors.FieldDescriptor JSR_TENANT;
     private static final Descriptors.FieldDescriptor JSR_SELECTOR;
@@ -47,6 +62,19 @@ public class OrchestratorApiValidator {
         JR_TENANT = field(JOB_REQUEST, JobRequest.TENANT_FIELD_NUMBER);
         JR_JOB = field(JOB_REQUEST, JobRequest.JOB_FIELD_NUMBER);
         JR_JOB_ATTRS = field(JOB_REQUEST, JobRequest.JOBATTRS_FIELD_NUMBER);
+
+        JOB_LAUNCH_REQUEST = JobLaunchRequest.getDescriptor();
+        JLR_TENANT = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.TENANT_FIELD_NUMBER);
+        JLR_TEMPLATE = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.TEMPLATE_FIELD_NUMBER);
+        JLR_JOB_TYPE = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.JOBTYPE_FIELD_NUMBER);
+        JLR_PARAMETERS = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.PARAMETERS_FIELD_NUMBER);
+        JLR_INPUTS = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.INPUTS_FIELD_NUMBER);
+        JLR_MODELS = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.MODELS_FIELD_NUMBER);
+        JLR_PATHS = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.PATHS_FIELD_NUMBER);
+        JLR_JOB_ATTRS = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.JOBATTRS_FIELD_NUMBER);
+
+        METADATA_WRITE_REQUEST = MetadataWriteRequest.getDescriptor();
+        MWR_OBJECT_TYPE = field(METADATA_WRITE_REQUEST, MetadataWriteRequest.OBJECTTYPE_FIELD_NUMBER);
 
         JOB_STATUS_REQUEST = JobStatusRequest.getDescriptor();
         JSR_TENANT = field(JOB_STATUS_REQUEST, JobStatusRequest.TENANT_FIELD_NUMBER);
@@ -78,6 +106,89 @@ public class OrchestratorApiValidator {
                 .pop();
 
         ctx = ctx.pushRepeated(JR_JOB_ATTRS)
+                .applyRepeated(TagUpdateValidator::tagUpdate, TagUpdate.class)
+                .applyRepeated(TagUpdateValidator::reservedAttrs, TagUpdate.class, false)
+                .pop();
+
+        return ctx;
+    }
+
+    @Validator(method = "createJobTemplate")
+    public static ValidationContext createJobTemplate(MetadataWriteRequest msg, ValidationContext ctx) {
+
+        ctx = MetadataApiValidator.createObject(msg, ctx, MetadataApiValidator.PUBLIC_API, null);
+
+        return ctx.push(MWR_OBJECT_TYPE)
+                .apply(CommonValidators.equalTo(ObjectType.JOB_TEMPLATE, "The object type must be JOB_TEMPLATE"), ObjectType.class)
+                .pop();
+    }
+
+    @Validator(method = "updateJobTemplate")
+    public static ValidationContext updateJobTemplate(MetadataWriteRequest msg, ValidationContext ctx) {
+
+        ctx = MetadataApiValidator.updateObject(msg, ctx, MetadataApiValidator.PUBLIC_API, null);
+
+        return ctx.push(MWR_OBJECT_TYPE)
+                .apply(CommonValidators.equalTo(ObjectType.JOB_TEMPLATE, "The object type must be JOB_TEMPLATE"), ObjectType.class)
+                .pop();
+    }
+
+    @Validator(method = "validateLaunch")
+    public static ValidationContext validateLaunch(JobLaunchRequest msg, ValidationContext ctx) {
+
+        return validateOrLaunch(msg, ctx);
+    }
+
+    @Validator(method = "launchJob")
+    public static ValidationContext launchJob(JobLaunchRequest msg, ValidationContext ctx) {
+
+        return validateOrLaunch(msg, ctx);
+    }
+
+    private static ValidationContext validateOrLaunch(JobLaunchRequest msg, ValidationContext ctx) {
+
+        ctx = ctx.push(JLR_TENANT)
+                .apply(CommonValidators::required)
+                .apply(CommonValidators::identifier)
+                .pop();
+
+        ctx = ctx.push(JLR_TEMPLATE)
+                .apply(CommonValidators::required)
+                .apply(ObjectIdValidator::tagSelector, TagSelector.class)
+                .apply(ObjectIdValidator::selectorType, TagSelector.class, ObjectType.JOB_TEMPLATE)
+                .apply(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
+                .pop();
+
+        ctx = ctx.push(JLR_JOB_TYPE)
+                .apply(CommonValidators::required)
+                .apply(CommonValidators::nonZeroEnum, JobType.class)
+                .pop();
+
+        ctx = ctx.pushMap(JLR_PARAMETERS)
+                .applyMapKeys(CommonValidators::identifier)
+                .applyMapValues(TypeSystemValidator::value, Value.class)
+                .pop();
+
+        ctx = ctx.pushMap(JLR_INPUTS)
+                .applyMapKeys(CommonValidators::identifier)
+                .applyMapValues(ObjectIdValidator::tagSelector, TagSelector.class)
+                .applyMapValues(ObjectIdValidator::selectorType, TagSelector.class, List.of(ObjectType.DATA, ObjectType.FILE))
+                .applyMapValues(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
+                .pop();
+
+        ctx = ctx.pushMap(JLR_MODELS)
+                .applyMapKeys(CommonValidators::identifier)
+                .applyMapValues(ObjectIdValidator::tagSelector, TagSelector.class)
+                .applyMapValues(ObjectIdValidator::selectorType, TagSelector.class, ObjectType.MODEL)
+                .applyMapValues(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
+                .pop();
+
+        ctx = ctx.pushMap(JLR_PATHS)
+                .applyMapKeys(CommonValidators::identifier)
+                .applyMapValues(CommonValidators::relativePath, String.class)
+                .pop();
+
+        ctx = ctx.pushRepeated(JLR_JOB_ATTRS)
                 .applyRepeated(TagUpdateValidator::tagUpdate, TagUpdate.class)
                 .applyRepeated(TagUpdateValidator::reservedAttrs, TagUpdate.class, false)
                 .pop();

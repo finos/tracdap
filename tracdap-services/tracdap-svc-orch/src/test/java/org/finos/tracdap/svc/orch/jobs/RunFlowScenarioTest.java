@@ -65,6 +65,7 @@ public class RunFlowScenarioTest {
     private static final String MODEL_LOG_LINE = "Scenario model [%s] ran";
 
     private static final String CONTEXT_SCENARIO = "chain";
+    private static final String TEMPLATE_SCENARIO = "declared_full";
 
     private static final Set<JobStatusCode> COMPLETED_STATES = Set.of(
             JobStatusCode.SUCCEEDED, JobStatusCode.FAILED, JobStatusCode.CANCELLED);
@@ -145,6 +146,68 @@ public class RunFlowScenarioTest {
             checkContext(output, contextId, "part_a");
 
         checkContext(result.getLogFileId(), contextId, "part_a");
+    }
+
+    @Test
+    @Timeout(value = 5, unit = TimeUnit.MINUTES)
+    void scenarioLaunchedFromTemplate() throws Exception {
+
+        var scenario = FlowScenario.load(platform.tracRepoDir(), TEMPLATE_SCENARIO);
+
+        var flowId = createFlow(scenario);
+        var models = importModels(scenario);
+        var inputs = loadInputs(scenario);
+
+        // Every model, input and parameter is an argument, filled at launch with the scenario's values
+
+        var template = JobTemplateDefinition.newBuilder()
+                .setJob(JobDefinition.newBuilder()
+                        .setJobType(JobType.RUN_FLOW)
+                        .setRunFlow(RunFlowJob.newBuilder().setFlow(MetadataUtil.selectorFor(flowId))));
+
+        var launch = JobLaunchRequest.newBuilder()
+                .setTenant(TEST_TENANT)
+                .setJobType(JobType.RUN_FLOW);
+
+        scenario.parameters().forEach((name, value) -> {
+            template.putParameters(name, JobTemplateParameter.newBuilder().setTarget(name).build());
+            launch.putParameters(name, value);
+        });
+
+        models.forEach((node, id) -> {
+            template.putModels(node + "_model", JobTemplateModel.newBuilder().setTarget(node).build());
+            launch.putModels(node + "_model", MetadataUtil.selectorFor(id));
+        });
+
+        inputs.forEach((input, id) -> {
+            template.putInputs(input, JobTemplateInput.newBuilder().setTarget(input).build());
+            launch.putInputs(input, MetadataUtil.selectorFor(id));
+        });
+
+        var templateId = platform.orchClientBlocking().createJobTemplate(MetadataWriteRequest.newBuilder()
+                .setTenant(TEST_TENANT)
+                .setObjectType(ObjectType.JOB_TEMPLATE)
+                .setDefinition(ObjectDefinition.newBuilder()
+                        .setObjectType(ObjectType.JOB_TEMPLATE)
+                        .setJobTemplate(template))
+                .build());
+
+        launch.setTemplate(MetadataUtil.selectorFor(templateId));
+
+        var jobId = platform.orchClientBlocking().launchJob(launch.build()).getJobId();
+        var result = checkResult(scenario, jobId, 1);
+
+        for (var output : result.getOutputsMap().values()) {
+
+            var outputTag = platform.metaClientBlocking().readObject(MetadataReadRequest.newBuilder()
+                    .setTenant(TEST_TENANT)
+                    .setSelector(output)
+                    .build());
+
+            Assertions.assertEquals(
+                    templateId.getObjectId(),
+                    MetadataCodec.decodeStringValue(outputTag.getAttrsOrThrow(MetadataConstants.TRAC_JOB_TEMPLATE_ATTR)));
+        }
     }
 
     private TagHeader createFlow(FlowScenario scenario) {

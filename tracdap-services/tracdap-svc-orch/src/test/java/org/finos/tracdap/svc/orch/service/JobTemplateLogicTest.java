@@ -1,0 +1,193 @@
+/*
+ * Licensed to the Fintech Open Source Foundation (FINOS) under one or
+ * more contributor license agreements. See the NOTICE file distributed
+ * with this work for additional information regarding copyright ownership.
+ * FINOS licenses this file to you under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with the
+ * License. You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.finos.tracdap.svc.orch.service;
+
+import org.finos.tracdap.api.JobLaunchRequest;
+import org.finos.tracdap.common.metadata.MetadataCodec;
+import org.finos.tracdap.metadata.*;
+import org.finos.tracdap.test.meta.SampleMetadata;
+import org.finos.tracdap.common.metadata.MetadataUtil;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+
+class JobTemplateLogicTest {
+
+    private static final TagSelector FLOW = MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.FLOW));
+    private static final TagSelector MODEL_A = MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.MODEL));
+    private static final TagSelector MODEL_B = MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.MODEL));
+    private static final TagSelector DATA_1 = MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.DATA));
+    private static final TagSelector DATA_2 = MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.DATA));
+
+    private static JobTemplateDefinition runFlowTemplate() {
+
+        return JobTemplateDefinition.newBuilder()
+                .setJob(JobDefinition.newBuilder()
+                        .setJobType(JobType.RUN_FLOW)
+                        .setRunFlow(RunFlowJob.newBuilder()
+                                .setFlow(FLOW)
+                                .putModels("model_a", MODEL_A)
+                                .putParameters("fixed_param", MetadataCodec.encodeValue(1L))))
+                .putParameters("reporting_date", JobTemplateParameter.newBuilder().setTarget("date_param").build())
+                .putParameters("scale", JobTemplateParameter.newBuilder().setTarget("scale_param").setOptional(true)
+                        .setDefaultValue(MetadataCodec.encodeValue(2.0)).build())
+                .putInputs("portfolio", JobTemplateInput.newBuilder().setTarget("accounts").build())
+                .putInputs("exclusions", JobTemplateInput.newBuilder().setTarget("exclude_ids").setOptional(true).build())
+                .putInputs("settings", JobTemplateInput.newBuilder().setTarget("settings").setOptional(true).setDefaultValue(DATA_2).build())
+                .putModels("scorecard", JobTemplateModel.newBuilder().setTarget("model_b").build())
+                .build();
+    }
+
+    @Test
+    void runFlow_argumentsFilled() {
+
+        var request = JobLaunchRequest.newBuilder()
+                .putParameters("reporting_date", MetadataCodec.encodeValue("2026-11-30"))
+                .putInputs("portfolio", DATA_1)
+                .putModels("scorecard", MODEL_B)
+                .build();
+
+        var job = JobTemplateLogic.buildJob(runFlowTemplate(), request).getRunFlow();
+
+        Assertions.assertEquals(FLOW, job.getFlow());
+        Assertions.assertEquals(MODEL_A, job.getModelsOrThrow("model_a"));
+        Assertions.assertEquals(MODEL_B, job.getModelsOrThrow("model_b"));
+        Assertions.assertEquals(MetadataCodec.encodeValue(1L), job.getParametersOrThrow("fixed_param"));
+        Assertions.assertEquals(MetadataCodec.encodeValue("2026-11-30"), job.getParametersOrThrow("date_param"));
+        Assertions.assertEquals(DATA_1, job.getInputsOrThrow("accounts"));
+
+        // Optional arguments left out take their defaults, or leave their target out of the job
+        Assertions.assertEquals(MetadataCodec.encodeValue(2.0), job.getParametersOrThrow("scale_param"));
+        Assertions.assertEquals(DATA_2, job.getInputsOrThrow("settings"));
+        Assertions.assertFalse(job.containsInputs("exclude_ids"));
+    }
+
+    @Test
+    void runFlow_suppliedValueOverDefault() {
+
+        var request = JobLaunchRequest.newBuilder()
+                .putParameters("reporting_date", MetadataCodec.encodeValue("2026-11-30"))
+                .putParameters("scale", MetadataCodec.encodeValue(5.0))
+                .putInputs("portfolio", DATA_1)
+                .putInputs("settings", DATA_1)
+                .putModels("scorecard", MODEL_B)
+                .build();
+
+        var job = JobTemplateLogic.buildJob(runFlowTemplate(), request).getRunFlow();
+
+        Assertions.assertEquals(MetadataCodec.encodeValue(5.0), job.getParametersOrThrow("scale_param"));
+        Assertions.assertEquals(DATA_1, job.getInputsOrThrow("settings"));
+    }
+
+    @Test
+    void runModel_argumentsFilled() {
+
+        var template = JobTemplateDefinition.newBuilder()
+                .setJob(JobDefinition.newBuilder()
+                        .setJobType(JobType.RUN_MODEL)
+                        .setRunModel(RunModelJob.newBuilder().setModel(MODEL_A)))
+                .putParameters("framework", JobTemplateParameter.newBuilder().setTarget("data_framework").build())
+                .putInputs("portfolio", JobTemplateInput.newBuilder().setTarget("round_trip_input").build())
+                .build();
+
+        var request = JobLaunchRequest.newBuilder()
+                .putParameters("framework", MetadataCodec.encodeValue("pandas"))
+                .putInputs("portfolio", DATA_1)
+                .build();
+
+        var job = JobTemplateLogic.buildJob(template, request).getRunModel();
+
+        Assertions.assertEquals(MODEL_A, job.getModel());
+        Assertions.assertEquals(MetadataCodec.encodeValue("pandas"), job.getParametersOrThrow("data_framework"));
+        Assertions.assertEquals(DATA_1, job.getInputsOrThrow("round_trip_input"));
+    }
+
+    private static JobTemplateDefinition importTemplate() {
+
+        var capture = CaptureSource.newBuilder()
+                .setLocation(ExternalLocation.newBuilder().setStorageKey("landing"))
+                .setSchemaSource(CaptureSchemaSource.CAPTURE_SCHEMA_FILE)
+                .build();
+
+        return JobTemplateDefinition.newBuilder()
+                .setJob(JobDefinition.newBuilder()
+                        .setJobType(JobType.IMPORT_DATA)
+                        .setImportData(ImportDataJob.newBuilder()
+                                .putCaptures("accounts", capture)
+                                .putCaptures("extra", capture)
+                                .putCaptures("fixed", capture.toBuilder().setLocation(capture.getLocation().toBuilder().setStoragePath("fixed.csv")).build())))
+                .putPaths("accounts_file", JobTemplatePath.newBuilder().setTarget("accounts").build())
+                .putPaths("extra_file", JobTemplatePath.newBuilder().setTarget("extra").setOptional(true).build())
+                .build();
+    }
+
+    @Test
+    void import_pathsFilled() {
+
+        var request = JobLaunchRequest.newBuilder()
+                .putPaths("accounts_file", "2026-11/accounts.parquet")
+                .build();
+
+        var captures = JobTemplateLogic.buildJob(importTemplate(), request).getImportData().getCapturesMap();
+
+        Assertions.assertEquals("2026-11/accounts.parquet", captures.get("accounts").getLocation().getStoragePath());
+        Assertions.assertEquals("landing", captures.get("accounts").getLocation().getStorageKey());
+        Assertions.assertEquals("fixed.csv", captures.get("fixed").getLocation().getStoragePath());
+
+        // An optional path with no value and no default leaves its capture out
+        Assertions.assertFalse(captures.containsKey("extra"));
+    }
+
+    @Test
+    void import_staticCheckJobFillsPaths() {
+
+        var template = importTemplate().toBuilder()
+                .putPaths("extra_file", JobTemplatePath.newBuilder().setTarget("extra").setOptional(true)
+                        .setDefaultValue("defaults/extra.csv").build())
+                .build();
+
+        var captures = JobTemplateLogic.staticCheckJob(template).getImportData().getCapturesMap();
+
+        Assertions.assertEquals(JobTemplateLogic.PATH_ARGUMENT_PLACEHOLDER, captures.get("accounts").getLocation().getStoragePath());
+        Assertions.assertEquals("defaults/extra.csv", captures.get("extra").getLocation().getStoragePath());
+        Assertions.assertEquals("fixed.csv", captures.get("fixed").getLocation().getStoragePath());
+    }
+
+    @Test
+    void export_pathsFilled() {
+
+        var placement = PlacementTarget.newBuilder()
+                .setDataId(DATA_1)
+                .setLocation(ExternalLocation.newBuilder().setStorageKey("outbound"))
+                .build();
+
+        var template = JobTemplateDefinition.newBuilder()
+                .setJob(JobDefinition.newBuilder()
+                        .setJobType(JobType.EXPORT_DATA)
+                        .setExportData(ExportDataJob.newBuilder().putPlacements("report", placement)))
+                .putPaths("report_file", JobTemplatePath.newBuilder().setTarget("report").setOptional(true)
+                        .setDefaultValue("reports/latest.csv").build())
+                .build();
+
+        var defaulted = JobTemplateLogic.buildJob(template, JobLaunchRequest.getDefaultInstance());
+        Assertions.assertEquals("reports/latest.csv", defaulted.getExportData().getPlacementsOrThrow("report").getLocation().getStoragePath());
+
+        var supplied = JobTemplateLogic.buildJob(template, JobLaunchRequest.newBuilder().putPaths("report_file", "reports/2026-11.csv").build());
+        Assertions.assertEquals("reports/2026-11.csv", supplied.getExportData().getPlacementsOrThrow("report").getLocation().getStoragePath());
+    }
+}
