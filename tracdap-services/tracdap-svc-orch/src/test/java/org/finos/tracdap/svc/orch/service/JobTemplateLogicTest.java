@@ -165,9 +165,19 @@ class JobTemplateLogicTest {
 
         var captures = JobTemplateLogic.staticCheckJob(template).getImportData().getCapturesMap();
 
-        Assertions.assertEquals(JobTemplateLogic.PATH_ARGUMENT_PLACEHOLDER, captures.get("accounts").getLocation().getStoragePath());
+        Assertions.assertEquals(JobTemplateLogic.pathArgumentPlaceholder("accounts"), captures.get("accounts").getLocation().getStoragePath());
         Assertions.assertEquals("defaults/extra.csv", captures.get("extra").getLocation().getStoragePath());
         Assertions.assertEquals("fixed.csv", captures.get("fixed").getLocation().getStoragePath());
+    }
+
+    @Test
+    void import_staticCheckJobPlaceholdersDistinct() {
+
+        var captures = JobTemplateLogic.staticCheckJob(importTemplate()).getImportData().getCapturesMap();
+
+        Assertions.assertNotEquals(
+                captures.get("accounts").getLocation().getStoragePath(),
+                captures.get("extra").getLocation().getStoragePath());
     }
 
     @Test

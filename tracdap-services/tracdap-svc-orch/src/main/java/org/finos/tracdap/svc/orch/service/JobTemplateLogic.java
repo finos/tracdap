@@ -31,11 +31,16 @@ import java.util.Map;
  */
 class JobTemplateLogic {
 
-    // A data file path that passes the static checks of a storage path, standing in for a path argument at save
-    // The checks that depend on the path itself are made on the launched job
-    static final String PATH_ARGUMENT_PLACEHOLDER = "template_path_argument.parquet";
-
     private JobTemplateLogic() {}
+
+    /**
+     * A data file path that passes the static checks of a storage path, standing in for a path argument at save.
+     * Each target has its own, so no two captures or placements share a path.
+     * The checks that depend on the path itself are made on the launched job.
+     */
+    static String pathArgumentPlaceholder(String target) {
+        return "template_path_argument_" + target + ".parquet";
+    }
 
     /**
      * The template's job with each path argument filled by its default, or a placeholder, for static validation at save.
@@ -45,7 +50,7 @@ class JobTemplateLogic {
         var paths = new java.util.HashMap<String, String>();
 
         for (var arg : template.getPathsMap().values()) {
-            var path = arg.hasDefaultValue() ? arg.getDefaultValue() : PATH_ARGUMENT_PLACEHOLDER;
+            var path = arg.hasDefaultValue() ? arg.getDefaultValue() : pathArgumentPlaceholder(arg.getTarget());
             paths.put(arg.getTarget(), path);
         }
 
