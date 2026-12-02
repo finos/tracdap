@@ -133,31 +133,34 @@ public class JobProcessor {
         var jobState = clientCallState(request.getTenant(), clientState);
         var client = lifecycle.configureClient(metaClient, jobState);
 
+        // The template's current tag applies to every launch, whatever tag the request names
+        var templateSelector = request.getTemplate().toBuilder().setLatestTag(true).build();
+
         Tag templateTag;
 
         try {
             templateTag = client.readObject(MetadataReadRequest.newBuilder()
                     .setTenant(request.getTenant())
-                    .setSelector(request.getTemplate())
+                    .setSelector(templateSelector)
                     .build());
         }
         catch (StatusRuntimeException e) {
 
             if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
-                var message = String.format("Job template not found: [%s]", MetadataUtil.objectKey(request.getTemplate()));
+                var message = String.format("Job template not found: [%s]", MetadataUtil.objectKey(templateSelector));
                 throw new EConsistencyValidation(message);
             }
 
             throw e;
         }
 
-        var templateKey = MetadataUtil.objectKey(request.getTemplate());
+        var templateKey = MetadataUtil.objectKey(templateSelector);
         var bundle = new MetadataBundle(
                 Map.of(templateKey, templateTag.getHeader()),
                 Map.of(MetadataUtil.objectKey(templateTag.getHeader()), templateTag.getDefinition()),
                 Map.of());
 
-        validator.validateConsistency(request, bundle, ResourceBundle.empty());
+        validator.validateConsistency(request.toBuilder().setTemplate(templateSelector).build(), bundle, ResourceBundle.empty());
 
         var template = templateTag.getDefinition().getJobTemplate();
         var job = JobTemplateLogic.buildJob(template, request);
@@ -171,7 +174,7 @@ public class JobProcessor {
         validator.validateFixedMethod(jobRequest, SUBMIT_JOB_METHOD);
 
         return jobRequest.toBuilder()
-                .setJob(job.toBuilder().setTemplate(request.getTemplate()))
+                .setJob(job.toBuilder().setTemplate(templateSelector))
                 .build();
     }
 

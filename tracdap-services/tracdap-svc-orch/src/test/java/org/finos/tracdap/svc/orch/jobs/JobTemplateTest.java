@@ -272,7 +272,7 @@ public class JobTemplateTest {
         Assertions.assertEquals(MetadataUtil.selectorFor(modelId), job.getRunModel().getModel());
         Assertions.assertEquals(MetadataCodec.encodeValue("pandas"), job.getRunModel().getParametersOrThrow("data_framework"));
         Assertions.assertEquals(MetadataUtil.selectorFor(inputDataId), job.getRunModel().getInputsOrThrow("round_trip_input"));
-        Assertions.assertEquals(MetadataUtil.selectorFor(restrictedV1), job.getTemplate());
+        Assertions.assertEquals(MetadataUtil.selectorFor(restrictedV1).toBuilder().setLatestTag(true).build(), job.getTemplate());
         Assertions.assertEquals(MetadataUtil.selectorFor(contextId), job.getContext());
 
         checkTemplate(jobTag, restrictedV1);
@@ -304,10 +304,25 @@ public class JobTemplateTest {
     @Test @Order(302)
     void launchJob_templateVersion() {
 
-        var status = platform.orchClientBlocking().launchJob(launchRequest(restrictedV2).build());
+        TestJobHooks.VALIDATIONS.clear();
+
+        // The request names the first tag of version 2, the template has since been renamed with a tag-only update
+        var firstTag = MetadataUtil.selectorFor(restrictedV2).toBuilder().setTagVersion(1).build();
+
+        var status = platform.orchClientBlocking().launchJob(launchRequest(restrictedV2).setTemplate(firstTag).build());
         Helpers.waitForJob(platform.orchClientBlocking(), TEST_TENANT, status.getJobId());
 
-        checkTemplate(readLatest(status.getJobId()), restrictedV2);
+        var jobTag = readLatest(status.getJobId());
+        checkTemplate(jobTag, restrictedV2);
+        Assertions.assertTrue(jobTag.getDefinition().getJob().getTemplate().getLatestTag());
+
+        // The job validation hook sees the template's current tag
+        var validation = TestJobHooks.VALIDATIONS.stream().filter(v -> v.definition().hasTemplate()).findFirst().orElseThrow();
+        var templateTag = validation.metadata().getTags().get(MetadataUtil.objectKey(
+                validation.metadata().getObjectMapping().get(MetadataUtil.objectKey(validation.definition().getTemplate()))));
+
+        Assertions.assertEquals(2, templateTag.getHeader().getTagVersion());
+        Assertions.assertEquals("Round trip, renamed", MetadataCodec.decodeStringValue(templateTag.getAttrsOrThrow("template_name")));
     }
 
     @Test @Order(303)
