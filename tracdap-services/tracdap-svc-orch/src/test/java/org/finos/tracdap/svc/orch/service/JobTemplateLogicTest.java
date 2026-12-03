@@ -23,11 +23,17 @@ import org.finos.tracdap.common.exception.EConsistencyValidation;
 import org.finos.tracdap.common.exception.EInputValidation;
 import org.finos.tracdap.common.metadata.MetadataCodec;
 import org.finos.tracdap.metadata.*;
+import org.finos.tracdap.test.flows.FlowScenario;
 import org.finos.tracdap.test.meta.SampleMetadata;
 import org.finos.tracdap.common.metadata.MetadataUtil;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.nio.file.Path;
+import java.util.List;
 
 
 class JobTemplateLogicTest {
@@ -54,6 +60,58 @@ class JobTemplateLogicTest {
                 .putInputs("exclusions", JobTemplateInput.newBuilder().setTarget("exclude_ids").setOptional(true).build())
                 .putModels("scorecard", JobTemplateModel.newBuilder().setTarget("model_b").build())
                 .build();
+    }
+
+    private static final Path TRAC_REPO_DIR = FlowScenario.findTracRepoDir();
+
+    static List<String> scenarios() {
+        return FlowScenario.scenarioNames(TRAC_REPO_DIR);
+    }
+
+    @ParameterizedTest
+    @MethodSource("scenarios")
+    void runFlow_scenarioLaunchedAsItsJob(String scenarioName) {
+
+        var scenario = FlowScenario.load(TRAC_REPO_DIR, scenarioName);
+
+        var runFlow = RunFlowJob.newBuilder()
+                .setFlow(MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.FLOW)))
+                .putAllParameters(scenario.parameters());
+
+        for (var node : scenario.models().keySet())
+            runFlow.putModels(node, MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.MODEL)));
+
+        for (var input : scenario.inputs().keySet())
+            runFlow.putInputs(input, MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.DATA)));
+
+        var job = JobDefinition.newBuilder().setJobType(JobType.RUN_FLOW).setRunFlow(runFlow).build();
+
+        var template = JobTemplateDefinition.newBuilder();
+        var launch = JobLaunchRequest.newBuilder().setJobType(JobType.RUN_FLOW);
+
+        for (var param : runFlow.getParametersMap().entrySet()) {
+            var name = "arg_" + param.getKey();
+            template.putParameters(name, JobTemplateParameter.newBuilder().setTarget(param.getKey()).build());
+            launch.putParameters(name, param.getValue());
+        }
+
+        for (var input : runFlow.getInputsMap().entrySet()) {
+            var name = "arg_" + input.getKey();
+            template.putInputs(name, JobTemplateInput.newBuilder().setTarget(input.getKey()).build());
+            launch.putInputs(name, input.getValue());
+        }
+
+        for (var model : runFlow.getModelsMap().entrySet()) {
+            var name = "arg_" + model.getKey();
+            template.putModels(name, JobTemplateModel.newBuilder().setTarget(model.getKey()).build());
+            launch.putModels(name, model.getValue());
+        }
+
+        template.setJob(job.toBuilder().setRunFlow(runFlow.clone().clearParameters().clearInputs().clearModels()));
+
+        var built = JobTemplateLogic.buildJob(template.build(), launch.build());
+
+        Assertions.assertEquals(job, built, String.format("Scenario [%s]: the launched job must be the scenario's job", scenarioName));
     }
 
     @Test

@@ -40,7 +40,7 @@ import java.util.stream.Collectors;
  *
  * <p>A template that fixes everything validates at save exactly as validateJob does on the same job.
  * A template with each input, parameter and (in a declared flow) model made an argument validates at save whenever
- * the job is valid, and launched with the scenario's values builds the same job.</p>
+ * the job is valid, and accepts a launch with the scenario's values.</p>
  */
 class JobTemplateScenarioTest {
 
@@ -119,12 +119,6 @@ class JobTemplateScenarioTest {
             launch.putAllModels(runFlow.getModelsMap());
 
         validator.validateConsistency(launch.build(), launchMetadata, ResourceBundle.empty());
-
-        var built = buildRunFlow(arguments, launch.build());
-        Assertions.assertEquals(jobDef, built, String.format("Scenario [%s]: the launched job must be the scenario's job", scenarioName));
-
-        var launchResult = result(() -> validator.validateConsistency(built, job.metadata, ResourceBundle.empty()));
-        Assertions.assertEquals(jobResult.ok, launchResult.ok, String.format("Scenario [%s]: launch result", scenarioName));
     }
 
     static JobTemplateDefinition argumentTemplate(JobDefinition jobDef, boolean withModels) {
@@ -149,17 +143,6 @@ class JobTemplateScenarioTest {
         }
 
         return template.setJob(jobDef.toBuilder().setRunFlow(runFlow)).build();
-    }
-
-    static JobDefinition buildRunFlow(JobTemplateDefinition template, JobLaunchRequest launch) {
-
-        var runFlow = template.getJob().getRunFlow().toBuilder();
-
-        template.getParametersMap().forEach((name, arg) -> runFlow.putParameters(arg.getTarget(), launch.getParametersOrThrow(name)));
-        template.getInputsMap().forEach((name, arg) -> runFlow.putInputs(arg.getTarget(), launch.getInputsOrThrow(name)));
-        template.getModelsMap().forEach((name, arg) -> runFlow.putModels(arg.getTarget(), launch.getModelsOrThrow(name)));
-
-        return template.getJob().toBuilder().setRunFlow(runFlow).build();
     }
 
     static ObjectDefinition templateObject(JobTemplateDefinition template) {
