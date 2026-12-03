@@ -44,6 +44,7 @@ enum ObjectType {
   RESOURCE = 11;
   CREDENTIAL = 12;
   IDENTITY = 13;
+  JOB_TEMPLATE = 14;
 }
 
 

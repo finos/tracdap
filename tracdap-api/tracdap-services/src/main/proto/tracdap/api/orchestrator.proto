@@ -25,6 +25,8 @@ option java_multiple_files = true;
 import "tracdap/metadata/object_id.proto";
 import "tracdap/metadata/job.proto";
 import "tracdap/metadata/tag_update.proto";
+import "tracdap/metadata/type.proto";
+import "tracdap/api/metadata.proto";
 
 import "google/api/annotations.proto";
 
@@ -57,6 +59,58 @@ service TracOrchestratorApi {
   rpc submitJob (JobRequest) returns (JobStatus) {
     option (google.api.http) = {
       post: "/{tenant}/submit-job"
+      body: "*"
+    };
+  }
+
+  /**
+   * Create a job template.
+   *
+   * A job template is a reusable job, in which some parameters, inputs, models and paths are
+   * arguments. The template is checked as validateJob() would check its job, arguments aside.
+   * The request is as for createObject(), with objectType JOB_TEMPLATE and a jobTemplate definition.
+   */
+  rpc createJobTemplate (MetadataWriteRequest) returns (metadata.TagHeader) {
+    option (google.api.http) = {
+      post: "/{tenant}/create-job-template"
+      body: "*"
+    };
+  }
+
+  /**
+   * Create a new version of a job template.
+   *
+   * The request is as for updateObject(). The job type and the flow or model of the template
+   * cannot change between versions. Use updateTag() for changes to the template's tag only.
+   */
+  rpc updateJobTemplate (MetadataWriteRequest) returns (metadata.TagHeader) {
+    option (google.api.http) = {
+      post: "/{tenant}/update-job-template"
+      body: "*"
+    };
+  }
+
+  /**
+   * Check whether a job can be launched from a job template, without launching it.
+   *
+   * The job is built from the template and the argument values, and validated as for validateJob().
+   */
+  rpc validateLaunch (JobLaunchRequest) returns (JobStatus) {
+    option (google.api.http) = {
+      post: "/{tenant}/validate-launch"
+      body: "*"
+    };
+  }
+
+  /**
+   * Launch a job from a job template.
+   *
+   * The job is built from the template at an explicit object version, read at its latest tag, and the argument
+   * values given, then validated and run as an ordinary job. Use checkJob() or followJob() to track it.
+   */
+  rpc launchJob (JobLaunchRequest) returns (JobStatus) {
+    option (google.api.http) = {
+      post: "/{tenant}/launch-job"
       body: "*"
     };
   }
@@ -103,6 +157,34 @@ message JobRequest {
   metadata.JobDefinition job = 2;
 
   repeated metadata.TagUpdate jobAttrs = 3;
+}
+
+/**
+ * Request to launch (or validate a launch of) a job from a job template
+ */
+message JobLaunchRequest {
+
+  string tenant = 1;
+
+  /// The job template, at an explicit object version and the latest tag, so a launch always sees the template's current attributes
+  metadata.TagSelector template = 2;
+
+  /// The job type, which must match the job type of the template
+  metadata.JobType jobType = 3;
+
+  /// Values for the parameter arguments of the template, keyed by argument name
+  map<string, metadata.Value> parameters = 4;
+
+  /// Values for the input arguments of the template, keyed by argument name, each at an explicit version
+  map<string, metadata.TagSelector> inputs = 5;
+
+  /// Values for the model arguments of the template, keyed by argument name, each at an explicit version
+  map<string, metadata.TagSelector> models = 6;
+
+  /// Values for the path arguments of the template, keyed by argument name
+  map<string, string> paths = 7;
+
+  repeated metadata.TagUpdate jobAttrs = 8;
 }
 
 /**
