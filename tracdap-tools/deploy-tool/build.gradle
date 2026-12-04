@@ -33,6 +33,13 @@ ext.addVersionInfo(sourceSets.getByName("main"), "TRAC Deploy Meta DB")
 
 application {
     mainClass.set("org.finos.tracdap.tools.deploy.DeployTool")
+
+    // Short-lived CLI tool: skip C2 JIT compilation and G1GC setup for faster startup
+    applicationDefaultJvmArgs = [
+        "-XX:TieredStopAtLevel=1",
+        "-XX:+UseSerialGC"
+    ]
+
     tasks.run.workingDir = rootProject.projectDir
 }
 
