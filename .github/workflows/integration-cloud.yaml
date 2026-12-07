@@ -250,10 +250,13 @@ jobs:
           . ./venv/bin/activate
           python tracdap-runtime/python/build_runtime.py --target codegen
 
+      # Runners can be hosted outside Azure, where another cloud's metadata endpoint answers the managed identity
+      # probe and ends the DefaultAzureCredential chain before it reaches the CLI login from azure/login
       - name: Integration tests
         env: ${{ vars }}
         run: | 
           . ./venv/bin/activate
+          if [ "${{ inputs.target }}" = "azure" ]; then export AZURE_TOKEN_CREDENTIALS=dev; fi
           python tracdap-runtime/python/build_runtime.py --target integration --pattern ${{ env.PYTHON_TESTS }}
 
       - name: Integration teardown script

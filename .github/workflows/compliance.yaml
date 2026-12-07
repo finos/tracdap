@@ -188,6 +188,12 @@ jobs:
       # CVE-2026-112909, CVE-2026-112911, CVE-2026-112939, CVE-2026-112915, CVE-2026-112912 and CVE-2026-112908 are in
       # filelock, fixed in 4.2.1, and CVE-2026-112935 is in filelock, fixed in 4.0.9. filelock is only pulled in as a
       # dependency of safety itself, which requires filelock < 4.0, it is not a dependency of the dist wheels.
+      # The same applies to CVE-2026-144333, CVE-2026-144334, CVE-2026-144335, CVE-2026-144336, CVE-2026-144338,
+      # CVE-2026-144339, CVE-2026-144340, CVE-2026-144342, CVE-2026-144352, CVE-2026-144353, CVE-2026-144381,
+      # CVE-2026-144382, CVE-2026-144383, CVE-2026-144384, CVE-2026-144385, CVE-2026-144386, CVE-2026-144387,
+      # CVE-2026-144388, CVE-2026-144389, CVE-2026-144391, CVE-2026-144392, CVE-2026-144393, CVE-2026-144394,
+      # CVE-2026-144395, CVE-2026-144403, CVE-2026-144404 in filelock, fixed in 4.3.0, and CVE-2026-144405 in filelock,
+      # fixed in 4.2.12.
       - name: Pip-audit Dependency Check
         env:
           PIP_AUDIT_PROGRESS_SPINNER: "off"
@@ -197,7 +203,14 @@ jobs:
             --ignore-vuln CVE-2026-112938 --ignore-vuln CVE-2026-112936 --ignore-vuln CVE-2026-112910 \
             --ignore-vuln CVE-2026-112909 --ignore-vuln CVE-2026-112911 --ignore-vuln CVE-2026-112939 \
             --ignore-vuln CVE-2026-112915 --ignore-vuln CVE-2026-112935 --ignore-vuln CVE-2026-112912 \
-            --ignore-vuln CVE-2026-112908
+            --ignore-vuln CVE-2026-112908 \
+            --ignore-vuln CVE-2026-144333 --ignore-vuln CVE-2026-144334 --ignore-vuln CVE-2026-144335 --ignore-vuln CVE-2026-144336 \
+            --ignore-vuln CVE-2026-144338 --ignore-vuln CVE-2026-144339 --ignore-vuln CVE-2026-144340 --ignore-vuln CVE-2026-144342 \
+            --ignore-vuln CVE-2026-144352 --ignore-vuln CVE-2026-144353 --ignore-vuln CVE-2026-144381 --ignore-vuln CVE-2026-144382 \
+            --ignore-vuln CVE-2026-144383 --ignore-vuln CVE-2026-144384 --ignore-vuln CVE-2026-144385 --ignore-vuln CVE-2026-144386 \
+            --ignore-vuln CVE-2026-144387 --ignore-vuln CVE-2026-144388 --ignore-vuln CVE-2026-144389 --ignore-vuln CVE-2026-144391 \
+            --ignore-vuln CVE-2026-144392 --ignore-vuln CVE-2026-144393 --ignore-vuln CVE-2026-144394 --ignore-vuln CVE-2026-144395 \
+            --ignore-vuln CVE-2026-144403 --ignore-vuln CVE-2026-144404 --ignore-vuln CVE-2026-144405
 
   web_api_compliance:
 
