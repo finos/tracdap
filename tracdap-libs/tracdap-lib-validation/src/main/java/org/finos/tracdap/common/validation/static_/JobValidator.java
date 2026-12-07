@@ -49,6 +49,7 @@ public class JobValidator {
     private static final Descriptors.FieldDescriptor JD_RESULT_ID;
     private static final Descriptors.FieldDescriptor JD_CONTEXT;
     private static final Descriptors.FieldDescriptor JD_CONTEXT_PART;
+    private static final Descriptors.FieldDescriptor JD_TEMPLATE;
 
     private static final Descriptors.Descriptor IMPORT_MODEL_JOB;
     private static final Descriptors.FieldDescriptor IMJ_LANGUAGE;
@@ -109,6 +110,7 @@ public class JobValidator {
         JD_RESULT_ID = field(JOB_DEFINITION, JobDefinition.RESULTID_FIELD_NUMBER);
         JD_CONTEXT = field(JOB_DEFINITION, JobDefinition.CONTEXT_FIELD_NUMBER);
         JD_CONTEXT_PART = field(JOB_DEFINITION, JobDefinition.CONTEXTPART_FIELD_NUMBER);
+        JD_TEMPLATE = field(JOB_DEFINITION, JobDefinition.TEMPLATE_FIELD_NUMBER);
 
         IMPORT_MODEL_JOB = ImportModelJob.getDescriptor();
         IMJ_LANGUAGE = field(IMPORT_MODEL_JOB, ImportModelJob.LANGUAGE_FIELD_NUMBER);
@@ -214,6 +216,24 @@ public class JobValidator {
                 .apply(CommonValidators::identifier)
                 .apply(CommonValidators::notTracReserved)
                 .pop();
+
+        // The template is recorded by the orchestrator on a job launched from a template, clients cannot set it
+
+        if (isClientRequest) {
+
+            ctx = ctx.push(JD_TEMPLATE)
+                    .apply(CommonValidators::omitted)
+                    .pop();
+        }
+        else {
+
+            ctx = ctx.push(JD_TEMPLATE)
+                    .apply(CommonValidators::optional)
+                    .apply(ObjectIdValidator::tagSelector, TagSelector.class)
+                    .apply(ObjectIdValidator::selectorType, TagSelector.class, ObjectType.JOB_TEMPLATE)
+                    .apply(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
+                    .pop();
+        }
 
         return ctx;
     }

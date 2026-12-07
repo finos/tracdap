@@ -102,6 +102,9 @@ public class JobProcessorHelpers {
         if (jobState.definition.hasContext())
             selectors.add(jobState.definition.getContext());
 
+        if (jobState.definition.hasTemplate())
+            selectors.add(jobState.definition.getTemplate());
+
         if (selectors.isEmpty()) {
             log.info("No additional metadata required");
             jobState.metadata = MetadataBundle.empty();
@@ -367,7 +370,7 @@ public class JobProcessorHelpers {
         var objects = new HashMap<>(jobState.metadata.getObjects());
         var tags = new HashMap<>(jobState.metadata.getTags());
 
-        // The job context is recorded by the platform, the runtime does not see it
+        // The job context and template are recorded by the platform, the runtime does not see them
 
         if (definition.hasContext()) {
 
@@ -379,7 +382,17 @@ public class JobProcessorHelpers {
             definition = definition.toBuilder().clearContext().clearContextPart().build();
         }
 
-        // The job's tag is sent without the context, or the status it had when the job was created
+        if (definition.hasTemplate()) {
+
+            var templateKey = MetadataUtil.objectKey(definition.getTemplate());
+            objectMapping.remove(templateKey);
+            objects.remove(templateKey);
+            tags.remove(templateKey);
+
+            definition = definition.toBuilder().clearTemplate().build();
+        }
+
+        // The job's tag is sent without the context or template, or the status it had when the job was created
 
         if (tags.containsKey(jobState.jobKey)) {
 
@@ -387,6 +400,8 @@ public class JobProcessorHelpers {
                     .removeAttrs(TRAC_JOB_CONTEXT_ATTR)
                     .removeAttrs(TRAC_JOB_CONTEXT_VERSION_ATTR)
                     .removeAttrs(TRAC_JOB_CONTEXT_PART_ATTR)
+                    .removeAttrs(TRAC_JOB_TEMPLATE_ATTR)
+                    .removeAttrs(TRAC_JOB_TEMPLATE_VERSION_ATTR)
                     .removeAttrs(TRAC_JOB_STATUS_ATTR)
                     .build();
 
@@ -714,6 +729,19 @@ public class JobProcessorHelpers {
                             .setAttrName(TRAC_JOB_CONTEXT_PART_ATTR)
                             .setValue(MetadataCodec.encodeValue(jobState.definition.getContextPart())));
                 }
+            }
+
+            if (jobState.definition != null && jobState.definition.hasTemplate()) {
+
+                var template = jobState.definition.getTemplate();
+
+                attrs.addAttrs(TagUpdate.newBuilder()
+                        .setAttrName(TRAC_JOB_TEMPLATE_ATTR)
+                        .setValue(MetadataCodec.encodeValue(template.getObjectId())));
+
+                attrs.addAttrs(TagUpdate.newBuilder()
+                        .setAttrName(TRAC_JOB_TEMPLATE_VERSION_ATTR)
+                        .setValue(MetadataCodec.encodeValue(template.getObjectVersion())));
             }
 
             if (objectId.getObjectVersion() == MetadataConstants.OBJECT_FIRST_VERSION) {

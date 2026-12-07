@@ -28,6 +28,8 @@ import org.finos.tracdap.common.plugin.PluginRegistry;
 import org.finos.tracdap.svc.orch.service.JobManager;
 import org.finos.tracdap.svc.orch.service.JobProcessor;
 
+import org.finos.tracdap.metadata.TagHeader;
+
 import io.grpc.stub.StreamObserver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -76,6 +78,60 @@ public class TracOrchestratorApi extends TracOrchestratorApiGrpc.TracOrchestrato
     }
 
     @Override
+    public void createJobTemplate(MetadataWriteRequest request, StreamObserver<TagHeader> response) {
+
+        try {
+            var clientState = commonConcerns.prepareClientCall(Context.current());
+            var result = jobProcessor.saveJobTemplate(request, false, clientState);
+            response.onNext(result);
+            response.onCompleted();
+        }
+        catch (Exception error) {
+            response.onError(error);
+        }
+    }
+
+    @Override
+    public void updateJobTemplate(MetadataWriteRequest request, StreamObserver<TagHeader> response) {
+
+        try {
+            var clientState = commonConcerns.prepareClientCall(Context.current());
+            var result = jobProcessor.saveJobTemplate(request, true, clientState);
+            response.onNext(result);
+            response.onCompleted();
+        }
+        catch (Exception error) {
+            response.onError(error);
+        }
+    }
+
+    @Override
+    public void validateLaunch(JobLaunchRequest request, StreamObserver<JobStatus> response) {
+
+        try {
+            var result = validateLaunchImpl(request);
+            response.onNext(result);
+            response.onCompleted();
+        }
+        catch (Exception error) {
+            response.onError(error);
+        }
+    }
+
+    @Override
+    public void launchJob(JobLaunchRequest request, StreamObserver<JobStatus> response) {
+
+        try {
+            var result = launchJobImpl(request);
+            response.onNext(result);
+            response.onCompleted();
+        }
+        catch (Exception error) {
+            response.onError(error);
+        }
+    }
+
+    @Override
     public void checkJob(JobStatusRequest request, StreamObserver<JobStatus> response) {
 
         try {
@@ -112,6 +168,23 @@ public class TracOrchestratorApi extends TracOrchestratorApiGrpc.TracOrchestrato
         var clientConfig = commonConcerns.prepareClientCall(Context.current());
         var jobState = jobProcessor.newJob(request, clientConfig);
         var assembled = jobProcessor.assembleAndValidate(jobState);
+        var cached = jobManager.addNewJob(assembled);
+
+        return jobProcessor.getStatus(cached);
+    }
+
+    private JobStatus validateLaunchImpl(JobLaunchRequest request) {
+
+        var clientConfig = commonConcerns.prepareClientCall(Context.current());
+        var assembled = jobProcessor.prepareLaunch(request, clientConfig);
+
+        return jobProcessor.getStatus(assembled);
+    }
+
+    private JobStatus launchJobImpl(JobLaunchRequest request) {
+
+        var clientConfig = commonConcerns.prepareClientCall(Context.current());
+        var assembled = jobProcessor.prepareLaunch(request, clientConfig);
         var cached = jobManager.addNewJob(assembled);
 
         return jobProcessor.getStatus(cached);
