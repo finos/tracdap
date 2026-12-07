@@ -185,6 +185,12 @@ message JobLaunchRequest {
   map<string, string> paths = 7;
 
   repeated metadata.TagUpdate jobAttrs = 8;
+
+  /// A CUSTOM object the launched job runs under, at an explicit version, set as the job's context
+  optional metadata.TagSelector context = 9;
+
+  /// Names a part of the context the launched job runs under, an identifier, only with a context
+  optional string contextPart = 10;
 }
 
 /**

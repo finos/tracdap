@@ -155,6 +155,30 @@ class JobTemplateLogicTest {
     }
 
     @Test
+    void contextFromLaunchRequest() {
+
+        var context = MetadataUtil.selectorFor(SampleMetadata.newHeader(ObjectType.CUSTOM));
+
+        var request = JobLaunchRequest.newBuilder()
+                .putParameters("reporting_date", MetadataCodec.encodeValue("2026-11-30"))
+                .putInputs("portfolio", DATA_1)
+                .putModels("scorecard", MODEL_B)
+                .setContext(context)
+                .setContextPart("slot_a")
+                .build();
+
+        var job = JobTemplateLogic.buildJob(runFlowTemplate(), request);
+
+        Assertions.assertEquals(context, job.getContext());
+        Assertions.assertEquals("slot_a", job.getContextPart());
+
+        var noContext = JobTemplateLogic.buildJob(runFlowTemplate(), request.toBuilder().clearContext().clearContextPart().build());
+
+        Assertions.assertFalse(noContext.hasContext());
+        Assertions.assertFalse(noContext.hasContextPart());
+    }
+
+    @Test
     void runModel_argumentsFilled() {
 
         var template = JobTemplateDefinition.newBuilder()

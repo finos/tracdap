@@ -48,6 +48,8 @@ public class OrchestratorApiValidator {
     private static final Descriptors.FieldDescriptor JLR_MODELS;
     private static final Descriptors.FieldDescriptor JLR_PATHS;
     private static final Descriptors.FieldDescriptor JLR_JOB_ATTRS;
+    private static final Descriptors.FieldDescriptor JLR_CONTEXT;
+    private static final Descriptors.FieldDescriptor JLR_CONTEXT_PART;
 
     private static final Descriptors.Descriptor METADATA_WRITE_REQUEST;
     private static final Descriptors.FieldDescriptor MWR_OBJECT_TYPE;
@@ -72,6 +74,8 @@ public class OrchestratorApiValidator {
         JLR_MODELS = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.MODELS_FIELD_NUMBER);
         JLR_PATHS = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.PATHS_FIELD_NUMBER);
         JLR_JOB_ATTRS = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.JOBATTRS_FIELD_NUMBER);
+        JLR_CONTEXT = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.CONTEXT_FIELD_NUMBER);
+        JLR_CONTEXT_PART = field(JOB_LAUNCH_REQUEST, JobLaunchRequest.CONTEXTPART_FIELD_NUMBER);
 
         METADATA_WRITE_REQUEST = MetadataWriteRequest.getDescriptor();
         MWR_OBJECT_TYPE = field(METADATA_WRITE_REQUEST, MetadataWriteRequest.OBJECTTYPE_FIELD_NUMBER);
@@ -192,6 +196,19 @@ public class OrchestratorApiValidator {
         ctx = ctx.pushRepeated(JLR_JOB_ATTRS)
                 .applyRepeated(TagUpdateValidator::tagUpdate, TagUpdate.class)
                 .applyRepeated(TagUpdateValidator::reservedAttrs, TagUpdate.class, false)
+                .pop();
+
+        ctx = ctx.push(JLR_CONTEXT)
+                .apply(CommonValidators::optional)
+                .apply(ObjectIdValidator::tagSelector, TagSelector.class)
+                .apply(ObjectIdValidator::selectorType, TagSelector.class, ObjectType.CUSTOM)
+                .apply(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
+                .pop();
+
+        ctx = ctx.push(JLR_CONTEXT_PART)
+                .apply(CommonValidators.onlyIf(msg.hasContext(), "a context is given"))
+                .apply(CommonValidators::identifier)
+                .apply(CommonValidators::notTracReserved)
                 .pop();
 
         return ctx;

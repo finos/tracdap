@@ -236,14 +236,11 @@ public class JobTemplateValidator {
                 .pop();
 
         ctx = ctx.push(JD_CONTEXT)
-                .apply(CommonValidators::optional)
-                .apply(ObjectIdValidator::tagSelector, TagSelector.class)
-                .apply(ObjectIdValidator::selectorType, TagSelector.class, ObjectType.CUSTOM)
-                .apply(ObjectIdValidator::explicitObjectVersion, TagSelector.class)
+                .apply(CommonValidators::omitted)
                 .pop();
 
         ctx = ctx.push(JD_CONTEXT_PART)
-                .apply(CommonValidators.onlyIf(job.hasContext(), "a context is given"))
+                .apply(CommonValidators::omitted)
                 .pop();
 
         switch (job.getJobType()) {

@@ -201,15 +201,19 @@ class JobTemplateValidatorTest {
     }
 
     @Test
-    void job_contextPartWithoutContextRefused() {
+    void job_contextRefused() {
 
-        var template = runFlowTemplate();
-        template.getJobBuilder().setContextPart("slot_a");
-        expectError(template, "unless a context is given");
+        var context = runFlowTemplate();
+        context.getJobBuilder().setContext(selector(ObjectType.CUSTOM));
+        expectError(context, "A value cannot be given for [context]");
 
-        var withContext = runFlowTemplate();
-        withContext.getJobBuilder().setContext(selector(ObjectType.CUSTOM)).setContextPart("slot_a");
-        expectValid(withContext);
+        var contextPart = runFlowTemplate();
+        contextPart.getJobBuilder().setContext(selector(ObjectType.CUSTOM)).setContextPart("slot_a");
+        expectError(contextPart, "A value cannot be given for [contextPart]");
+
+        var partOnly = runModelTemplate();
+        partOnly.getJobBuilder().setContextPart("slot_a");
+        expectError(partOnly, "A value cannot be given for [contextPart]");
     }
 
     @Test
@@ -230,10 +234,6 @@ class JobTemplateValidatorTest {
         var latestInput = runFlowTemplate();
         latestInput.getJobBuilder().getRunFlowBuilder().putInputs("fixed_input", latest(ObjectType.DATA));
         expectError(latestInput, "explicit");
-
-        var latestContext = runFlowTemplate();
-        latestContext.getJobBuilder().setContext(latest(ObjectType.CUSTOM));
-        expectError(latestContext, "explicit");
     }
 
     @Test

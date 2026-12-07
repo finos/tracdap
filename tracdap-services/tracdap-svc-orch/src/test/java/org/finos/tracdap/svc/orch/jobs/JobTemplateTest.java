@@ -204,6 +204,11 @@ public class JobTemplateTest {
         fixedResult.getJobBuilder().getRunModelBuilder().putOutputs("round_trip_output", MetadataUtil.selectorFor(inputDataId));
         expectError(Status.Code.INVALID_ARGUMENT, "A job template cannot hold [outputs]",
                 () -> orchClient.createJobTemplate(templateRequest(fixedResult.build()).build()));
+
+        var withContext = openTemplateDef().toBuilder();
+        withContext.getJobBuilder().setContext(MetadataUtil.selectorFor(contextId));
+        expectError(Status.Code.INVALID_ARGUMENT, "A value cannot be given for [context]",
+                () -> orchClient.createJobTemplate(templateRequest(withContext.build()).build()));
     }
 
     @Test @Order(204)
@@ -261,7 +266,12 @@ public class JobTemplateTest {
 
         TestJobHooks.VALIDATIONS.clear();
 
-        var status = platform.orchClientBlocking().launchJob(launchRequest(restrictedV1).build());
+        var request = launchRequest(restrictedV1)
+                .setContext(MetadataUtil.selectorFor(contextId))
+                .setContextPart("slot_a")
+                .build();
+
+        var status = platform.orchClientBlocking().launchJob(request);
         launchedJob = status.getJobId();
 
         var finalStatus = Helpers.waitForJob(platform.orchClientBlocking(), TEST_TENANT, launchedJob);
@@ -277,8 +287,10 @@ public class JobTemplateTest {
         Assertions.assertEquals(MetadataUtil.selectorFor(inputDataId), job.getRunModel().getInputsOrThrow("round_trip_input"));
         Assertions.assertEquals(templateSelector(restrictedV1), job.getTemplate());
         Assertions.assertEquals(MetadataUtil.selectorFor(contextId), job.getContext());
+        Assertions.assertEquals("slot_a", job.getContextPart());
 
         checkTemplate(jobTag, restrictedV1);
+        checkContext(jobTag);
         Assertions.assertEquals("2026-11", MetadataCodec.decodeStringValue(jobTag.getAttrsOrThrow("atlas_cycle")));
 
         // The launching principal is the job's creator, as for the template they created
@@ -293,8 +305,9 @@ public class JobTemplateTest {
 
         launchedOutput = dataOutputs.get(0).getHeader();
         checkTemplate(readLatest(launchedOutput), restrictedV1);
+        checkContext(readLatest(launchedOutput));
 
-        // The job validation hook sees the template, with the template in the metadata bundle
+        // The job validation hook sees the template and the context, both in the metadata bundle
         var validation = TestJobHooks.VALIDATIONS.stream()
                 .filter(v -> v.definition().hasTemplate())
                 .findFirst()
@@ -302,6 +315,8 @@ public class JobTemplateTest {
 
         Assertions.assertTrue(validation.metadata().hasObject(validation.definition().getTemplate()));
         Assertions.assertEquals(ObjectType.JOB_TEMPLATE, validation.metadata().getObject(validation.definition().getTemplate()).getObjectType());
+        Assertions.assertEquals(MetadataUtil.selectorFor(contextId), validation.definition().getContext());
+        Assertions.assertTrue(validation.metadata().hasObject(validation.definition().getContext()));
     }
 
     @Test @Order(302)
@@ -370,6 +385,15 @@ public class JobTemplateTest {
             expectError(Status.Code.INVALID_ARGUMENT, "explicit",
                     () -> launch.apply(launchRequest(restrictedV1).setTemplate(MetadataUtil.selectorForLatest(restrictedV1)).build()));
 
+            expectError(Status.Code.INVALID_ARGUMENT, "unless a context is given",
+                    () -> launch.apply(launchRequest(restrictedV1).setContextPart("slot_a").build()));
+
+            expectError(Status.Code.INVALID_ARGUMENT, "explicit",
+                    () -> launch.apply(launchRequest(restrictedV1).setContext(MetadataUtil.selectorForLatest(contextId)).build()));
+
+            expectError(Status.Code.INVALID_ARGUMENT, "CUSTOM",
+                    () -> launch.apply(launchRequest(restrictedV1).setContext(MetadataUtil.selectorFor(inputDataId)).build()));
+
             // The built job gets the full job validation, reported against the argument: here the dataset does not fit the model's input
             expectErrorParts(Status.Code.FAILED_PRECONDITION,
                     () -> launch.apply(launchRequest(openTemplate).putInputs("portfolio", MetadataUtil.selectorFor(otherDataId)).build()),
@@ -419,7 +443,7 @@ public class JobTemplateTest {
     }
 
     @Test @Order(307)
-    void launchJob_noContextFromTemplateWithout() {
+    void launchJob_noContextUnlessSupplied() {
 
         var status = platform.orchClientBlocking().launchJob(launchRequest(openTemplate).build());
         var finalStatus = Helpers.waitForJob(platform.orchClientBlocking(), TEST_TENANT, status.getJobId());
@@ -522,8 +546,7 @@ public class JobTemplateTest {
         return JobTemplateDefinition.newBuilder()
                 .setJob(JobDefinition.newBuilder()
                         .setJobType(JobType.RUN_MODEL)
-                        .setRunModel(RunModelJob.newBuilder().setModel(MetadataUtil.selectorFor(modelId)))
-                        .setContext(MetadataUtil.selectorFor(contextId)))
+                        .setRunModel(RunModelJob.newBuilder().setModel(MetadataUtil.selectorFor(modelId))))
                 .putParameters("framework", JobTemplateParameter.newBuilder().setTarget("data_framework").setLabel(frameworkLabel).build())
                 .putInputs("portfolio", JobTemplateInput.newBuilder().setTarget("round_trip_input").setObjectId(inputDataId.getObjectId()).build())
                 .build();
@@ -567,6 +590,19 @@ public class JobTemplateTest {
             request.putParameters("framework", MetadataCodec.encodeValue("pandas"));
 
         return request;
+    }
+
+    private static void checkContext(org.finos.tracdap.metadata.Tag tag) {
+
+        Assertions.assertEquals(
+                contextId.getObjectId(),
+                MetadataCodec.decodeStringValue(tag.getAttrsOrThrow(MetadataConstants.TRAC_JOB_CONTEXT_ATTR)),
+                MetadataUtil.objectKey(tag.getHeader()));
+
+        Assertions.assertEquals(
+                "slot_a",
+                MetadataCodec.decodeStringValue(tag.getAttrsOrThrow(MetadataConstants.TRAC_JOB_CONTEXT_PART_ATTR)),
+                MetadataUtil.objectKey(tag.getHeader()));
     }
 
     private static void checkTemplate(org.finos.tracdap.metadata.Tag tag, TagHeader template) {

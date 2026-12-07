@@ -58,11 +58,25 @@ class JobTemplateLogic {
     }
 
     /**
-     * The job launched from a template, with each argument filled by the value supplied or its default.
+     * The job launched from a template, with each argument filled by the value supplied or its default,
+     * and the context and context part of the launch request.
      *
      * An optional argument with no value and no default leaves its target out of the job.
      */
     static JobDefinition buildJob(JobTemplateDefinition template, JobLaunchRequest request) {
+
+        var job = fillArguments(template, request).toBuilder();
+
+        if (request.hasContext())
+            job.setContext(request.getContext());
+
+        if (request.hasContextPart())
+            job.setContextPart(request.getContextPart());
+
+        return job.build();
+    }
+
+    private static JobDefinition fillArguments(JobTemplateDefinition template, JobLaunchRequest request) {
 
         var job = template.getJob();
 
