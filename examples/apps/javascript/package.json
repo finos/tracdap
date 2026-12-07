@@ -24,7 +24,7 @@
   "dependencies": {
     "@finos/tracdap-web-api": "file:../../../tracdap-api/packages/web",
     "apache-arrow": "^21.0.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.0",
     "xhr2": "^0.2.1"
   },
   "scripts": {
