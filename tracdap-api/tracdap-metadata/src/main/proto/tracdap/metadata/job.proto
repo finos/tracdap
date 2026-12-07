@@ -115,6 +115,10 @@ message JobDefinition {
   /// Names a part of the context the job runs under, an identifier, only with a context
   /// Recorded on the job and its outputs, it is not used to run the job
   optional string contextPart = 10;
+
+  /// The job template the job was launched from, at an explicit version, set only by launchJob()
+  /// Recorded on the job and its outputs, it is not used to run the job
+  optional TagSelector template = 11;
 }
 
 /**

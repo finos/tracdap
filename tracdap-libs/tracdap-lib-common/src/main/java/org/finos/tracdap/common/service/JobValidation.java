@@ -23,7 +23,7 @@ import org.finos.tracdap.metadata.JobDefinition;
 
 /**
  * A job being validated, as seen by an {@link IJobValidationHook}.
- * The metadata bundle holds every object the job refers to, including its context, keyed by the selectors in the job.
+ * The metadata bundle holds every object the job refers to, including its context and template, keyed by the selectors in the job.
  */
 public class JobValidation {
 

@@ -245,6 +245,20 @@ public class ObjectIdValidator {
         return ctx;
     }
 
+    public static ValidationContext latestTag(TagSelector selector, ValidationContext ctx) {
+
+        if (!selector.getLatestTag()) {
+
+            var err = String.format(
+                    "The [%s] selector must refer to the latest tag version, fixed tag versions are not allowed",
+                    ctx.fieldName());
+
+            ctx = ctx.error(err);
+        }
+
+        return ctx;
+    }
+
     public static ValidationContext fixedObjectVersion(TagSelector selector, ValidationContext ctx) {
 
         if (selector.hasLatestObject()) {

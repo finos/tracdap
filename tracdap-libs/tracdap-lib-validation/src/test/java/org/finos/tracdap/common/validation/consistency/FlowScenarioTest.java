@@ -184,7 +184,7 @@ class FlowScenarioTest {
      * The objects a scenario's job refers to, held in memory as the orchestrator holds them after loading.
      * Supplied inputs and prior outputs take the schema or file type of the model socket they connect to.
      */
-    private static class ScenarioJob {
+    static class ScenarioJob {
 
         final FlowScenario scenario;
         final MetadataBundle metadata = MetadataBundle.empty();
