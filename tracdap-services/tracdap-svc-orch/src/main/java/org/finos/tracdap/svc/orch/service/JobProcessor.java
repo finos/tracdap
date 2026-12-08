@@ -47,6 +47,7 @@ import org.finos.tracdap.metadata.*;
 
 import com.google.protobuf.Descriptors;
 import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 
@@ -54,9 +55,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.Serializable;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 import static org.finos.tracdap.common.metadata.MetadataConstants.TRAC_JOB_STATUS_ATTR;
 
@@ -70,6 +79,13 @@ public class JobProcessor {
     private static final Descriptors.MethodDescriptor VALIDATE_JOB_METHOD = OrchestratorServiceProto.getDescriptor()
             .findServiceByName("TracOrchestratorApi")
             .findMethodByName("validateJob");
+
+    static final Duration PROGRESS_READ_DEADLINE = Duration.ofSeconds(2);
+    static final Duration PROGRESS_REUSE_TIME = Duration.ofSeconds(3);
+    static final Duration PROGRESS_RETENTION_TIME = Duration.ofSeconds(30);
+
+    private static final Set<JobStatusCode> PROGRESS_STATUS = Set.of(
+            JobStatusCode.SUBMITTED, JobStatusCode.RUNNING, JobStatusCode.FINISHING);
 
     private final Logger log = LoggerFactory.getLogger(getClass());
 
@@ -85,6 +101,11 @@ public class JobProcessor {
 
     // TODO: Refactor into this class
     private final JobProcessorHelpers lifecycle;
+
+    // checkJob runs on any orch-svc thread, entries are replaced whole and completed once, never changed after
+    // A read in progress is an incomplete entry, callers that poll meanwhile wait for its outcome
+    private final ConcurrentHashMap<String, CompletableFuture<ProgressRead>> progressReads = new ConcurrentHashMap<>();
+    private Clock clock = Clock.systemUTC();
 
 
     public JobProcessor(
@@ -305,6 +326,30 @@ public class JobProcessor {
         }
 
         return status.build();
+    }
+
+    public JobStatus checkJob(JobStatusRequest request, TagSelector jobSelector, Optional<JobState> cachedJob) {
+
+        // Jobs are not removed when they finish, an instance may never see the job it polled finish
+        var now = clock.instant();
+        progressReads.entrySet().removeIf(entry -> pastRetention(entry.getValue(), now));
+
+        // A cached job is only reported to callers in its own tenant
+        if (cachedJob.isPresent() && cachedJob.get().tenant.equals(request.getTenant())) {
+
+            var status = getStatus(cachedJob.get());
+
+            if (!PROGRESS_STATUS.contains(status.getStatusCode()))
+                return status;
+
+            return readProgress(cachedJob.get())
+                    .map(progress -> status.toBuilder().setProgress(progress).build())
+                    .orElse(status);
+        }
+
+        var clientState = commonConcerns.prepareClientCall(Context.current());
+
+        return lifecycle.getStatusFromMetadata(request.getTenant(), jobSelector, clientState);
     }
 
     public JobState assembleAndValidate(JobState jobState) {
@@ -535,6 +580,144 @@ public class JobProcessor {
                 newState.statusMessage = "Job status could not be determined";
 
                 return newState;
+        }
+    }
+
+    void setClock(Clock clock) {
+        this.clock = clock;
+    }
+
+    Set<String> progressReadsHeld() {
+        return Set.copyOf(progressReads.keySet());
+    }
+
+    private Optional<JobProgress> readProgress(JobState jobState) {
+
+        var now = clock.instant();
+
+        if (jobState.jobConfig == null)
+            return Optional.empty();
+
+        var properties = jobState.jobConfig.getPropertiesMap();
+        var storageKey = properties.get(ConfigKeys.RESULT_STORAGE_LOCATION);
+        var progressPath = properties.get(ConfigKeys.RESULT_PROGRESS_PATH);
+
+        // Jobs submitted before progress existed have no progress path
+        if (storageKey == null || progressPath == null)
+            return Optional.empty();
+
+        // Polls inside the reuse time get the last outcome, whatever the number of callers
+        // Only the caller that replaces an expired entry reads the snapshot
+        while (true) {
+
+            var priorEntry = progressReads.get(jobState.jobKey);
+            var priorRead = priorEntry != null ? priorEntry.getNow(null) : null;
+
+            if (priorEntry != null && (priorRead == null || priorRead.reuseUntil.isAfter(now)))
+                return Optional.ofNullable(priorEntry.join().progress);
+
+            var nextEntry = new CompletableFuture<ProgressRead>();
+
+            var claimed = priorEntry != null
+                    ? progressReads.replace(jobState.jobKey, priorEntry, nextEntry)
+                    : progressReads.putIfAbsent(jobState.jobKey, nextEntry) == null;
+
+            if (claimed) {
+                var read = readAndComplete(jobState, storageKey, progressPath, priorRead, nextEntry, now);
+                return Optional.ofNullable(read.progress);
+            }
+        }
+    }
+
+    private ProgressRead readAndComplete(
+            JobState jobState, String storageKey, String progressPath,
+            ProgressRead priorRead, CompletableFuture<ProgressRead> entry, Instant now) {
+
+        // Callers waiting on the entry always get an outcome, even if the read throws
+        var read = priorRead != null
+                ? new ProgressRead(now, priorRead.progress, priorRead.snapshotSeen)
+                : new ProgressRead(now, null, false);
+
+        try {
+            read = readSnapshot(jobState, storageKey, progressPath, priorRead, now);
+            return read;
+        }
+        finally {
+            entry.complete(read);
+        }
+    }
+
+    private static boolean pastRetention(CompletableFuture<ProgressRead> entry, Instant now) {
+
+        var read = entry.getNow(null);
+
+        return read != null && read.retainUntil.isBefore(now);
+    }
+
+    private ProgressRead readSnapshot(
+            JobState jobState, String storageKey, String progressPath,
+            ProgressRead priorRead, Instant now) {
+
+        var snapshotSeen = priorRead != null && priorRead.snapshotSeen;
+        var priorProgress = priorRead != null ? priorRead.progress : null;
+
+        // One deadline covers the whole read, a deadline is absolute so it is applied per call
+        var deadline = Deadline.after(PROGRESS_READ_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+
+        try {
+
+            var clientState = commonConcerns.prepareClientCall(Context.ROOT);
+            var client = clientState.configureClient(storageClient);
+
+            // Reading a file that does not exist yet logs an error in the data service, so check first
+            if (!snapshotSeen) {
+
+                var existsRequest = StorageRequest.newBuilder()
+                        .setTenant(jobState.tenant)
+                        .setStorageKey(storageKey)
+                        .setStoragePath(progressPath)
+                        .build();
+
+                if (!client.withDeadline(deadline).exists(existsRequest).getExists())
+                    return new ProgressRead(now, null, false);
+            }
+
+            var readRequest = StorageReadRequest.newBuilder()
+                    .setTenant(jobState.tenant)
+                    .setStorageKey(storageKey)
+                    .setStoragePath(progressPath)
+                    .build();
+
+            var snapshot = client.withDeadline(deadline).readSmallFile(readRequest);
+
+            // A newer runtime may write fields this version does not know
+            var progress = configParser.parseConfig(
+                    snapshot.getContent().toByteArray(), ConfigFormat.JSON,
+                    JobProgress.class, /* leniency = */ true);
+
+            return new ProgressRead(now, progress, true);
+        }
+        catch (ETrac | StatusRuntimeException e) {
+
+            // A missing or partly written snapshot is normal while a job runs, the last snapshot read is kept
+            log.debug("Job progress not available for [{}]: {}", jobState.jobKey, e.getMessage());
+
+            return new ProgressRead(now, priorProgress, snapshotSeen);
+        }
+    }
+
+    private static final class ProgressRead {
+
+        final Instant reuseUntil;
+        final Instant retainUntil;
+        final JobProgress progress;
+        final boolean snapshotSeen;
+
+        ProgressRead(Instant readTime, JobProgress progress, boolean snapshotSeen) {
+            this.reuseUntil = readTime.plus(PROGRESS_REUSE_TIME);
+            this.retainUntil = readTime.plus(PROGRESS_RETENTION_TIME);
+            this.progress = progress;
+            this.snapshotSeen = snapshotSeen;
         }
     }
 
