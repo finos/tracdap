@@ -18,8 +18,9 @@
 package org.finos.tracdap.common.service;
 
 /**
- * Extension point for job validation, called by the orchestrator for submitJob and validateJob, after consistency
- * validation and before the job is saved. Registered as a singleton in the
+ * Extension point for job validation, called by the orchestrator for submitJob, validateJob, launchJob and
+ * validateLaunch, after consistency validation and before the job is saved. A job launched from a template has
+ * the template set, and the template is in the metadata bundle. Registered as a singleton in the
  * {@link org.finos.tracdap.common.plugin.PluginRegistry} during extension startup.
  */
 public interface IJobValidationHook {

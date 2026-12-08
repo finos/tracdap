@@ -29,8 +29,10 @@ import org.finos.tracdap.common.config.ConfigParser;
 import org.finos.tracdap.common.exception.*;
 import org.finos.tracdap.common.grpc.RequestMetadata;
 import org.finos.tracdap.common.grpc.UserMetadata;
+import org.finos.tracdap.common.metadata.MetadataBundle;
 import org.finos.tracdap.common.metadata.MetadataCodec;
 import org.finos.tracdap.common.metadata.MetadataUtil;
+import org.finos.tracdap.common.metadata.ResourceBundle;
 import org.finos.tracdap.common.middleware.GrpcClientState;
 import org.finos.tracdap.common.middleware.GrpcConcern;
 import org.finos.tracdap.common.plugin.PluginRegistry;
@@ -38,13 +40,14 @@ import org.finos.tracdap.common.service.IJobValidationHook;
 import org.finos.tracdap.common.service.JobValidation;
 import org.finos.tracdap.common.service.TenantConfigManager;
 import org.finos.tracdap.common.validation.Validator;
+import org.finos.tracdap.common.validation.consistency.JobTemplateConsistencyValidator;
 import org.finos.tracdap.config.JobResult;
 import org.finos.tracdap.config.PlatformConfig;
-import org.finos.tracdap.metadata.JobStatusCode;
-import org.finos.tracdap.metadata.ObjectType;
-import org.finos.tracdap.metadata.TagUpdate;
+import org.finos.tracdap.metadata.*;
 
+import com.google.protobuf.Descriptors;
 import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 
@@ -52,13 +55,37 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.Serializable;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 import static org.finos.tracdap.common.metadata.MetadataConstants.TRAC_JOB_STATUS_ATTR;
 
 
 public class JobProcessor {
+
+    private static final Descriptors.MethodDescriptor SUBMIT_JOB_METHOD = OrchestratorServiceProto.getDescriptor()
+            .findServiceByName("TracOrchestratorApi")
+            .findMethodByName("submitJob");
+
+    private static final Descriptors.MethodDescriptor VALIDATE_JOB_METHOD = OrchestratorServiceProto.getDescriptor()
+            .findServiceByName("TracOrchestratorApi")
+            .findMethodByName("validateJob");
+
+    static final Duration PROGRESS_READ_DEADLINE = Duration.ofSeconds(2);
+    static final Duration PROGRESS_REUSE_TIME = Duration.ofSeconds(3);
+    static final Duration PROGRESS_RETENTION_TIME = Duration.ofSeconds(30);
+
+    private static final Set<JobStatusCode> PROGRESS_STATUS = Set.of(
+            JobStatusCode.SUBMITTED, JobStatusCode.RUNNING, JobStatusCode.FINISHING);
 
     private final Logger log = LoggerFactory.getLogger(getClass());
 
@@ -74,6 +101,11 @@ public class JobProcessor {
 
     // TODO: Refactor into this class
     private final JobProcessorHelpers lifecycle;
+
+    // checkJob runs on any orch-svc thread, entries are replaced whole and completed once, never changed after
+    // A read in progress is an incomplete entry, callers that poll meanwhile wait for its outcome
+    private final ConcurrentHashMap<String, CompletableFuture<ProgressRead>> progressReads = new ConcurrentHashMap<>();
+    private Clock clock = Clock.systemUTC();
 
 
     public JobProcessor(
@@ -111,6 +143,165 @@ public class JobProcessor {
         return jobState;
     }
 
+    /**
+     * Build and validate the job launched from a template, ready to submit.
+     *
+     * <p>The arguments are checked against the template, then the built job is checked as a submitted job is,
+     * with errors about an argument's target reported against the argument.</p>
+     */
+    public JobState prepareLaunch(JobLaunchRequest request, GrpcClientState clientState) {
+
+        var jobState = clientCallState(request.getTenant(), clientState);
+        var client = lifecycle.configureClient(metaClient, jobState);
+
+        var templateSelector = request.getTemplate();
+
+        Tag templateTag;
+
+        try {
+            templateTag = client.readObject(MetadataReadRequest.newBuilder()
+                    .setTenant(request.getTenant())
+                    .setSelector(templateSelector)
+                    .build());
+        }
+        catch (StatusRuntimeException e) {
+
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                var message = String.format("Job template not found: [%s]", MetadataUtil.objectKey(templateSelector));
+                throw new EConsistencyValidation(message);
+            }
+
+            throw e;
+        }
+
+        var templateKey = MetadataUtil.objectKey(templateSelector);
+        var bundle = new MetadataBundle(
+                Map.of(templateKey, templateTag.getHeader()),
+                Map.of(MetadataUtil.objectKey(templateTag.getHeader()), templateTag.getDefinition()),
+                Map.of());
+
+        validator.validateConsistency(request, bundle, ResourceBundle.empty());
+
+        var template = templateTag.getDefinition().getJobTemplate();
+        var job = JobTemplateLogic.buildJob(template, request);
+
+        var jobRequest = JobRequest.newBuilder()
+                .setTenant(request.getTenant())
+                .setJob(job)
+                .addAllJobAttrs(request.getJobAttrsList())
+                .build();
+
+        try {
+
+            validator.validateFixedMethod(jobRequest, SUBMIT_JOB_METHOD);
+
+            var launchRequest = jobRequest.toBuilder()
+                    .setJob(job.toBuilder().setTemplate(templateSelector))
+                    .build();
+
+            return assembleAndValidate(newJob(launchRequest, clientState));
+        }
+        catch (EValidation e) {
+            throw JobTemplateLogic.argumentErrors(template, e);
+        }
+    }
+
+    /**
+     * Validate a job template and save it, as a new object or a new version.
+     */
+    public TagHeader saveJobTemplate(MetadataWriteRequest request, boolean isUpdate, GrpcClientState clientState) {
+
+        var template = request.getDefinition().getJobTemplate();
+
+        // The fields of the job are checked as for a job request, with the path arguments filled in
+
+        var staticCheck = JobRequest.newBuilder()
+                .setTenant(request.getTenant())
+                .setJob(JobTemplateLogic.staticCheckJob(template))
+                .build();
+
+        validator.validateFixedMethod(staticCheck, VALIDATE_JOB_METHOD);
+
+        var jobState = clientCallState(request.getTenant(), clientState);
+        jobState.jobType = template.getJob().getJobType();
+        jobState.definition = template.getJob();
+
+        try {
+
+            jobState = lifecycle.loadMetadata(jobState);
+
+            for (var arg : template.getInputsMap().values())
+                if (arg.hasObjectId())
+                    loadRestrictedObject(jobState, arg.getObjectId(), JobTemplateConsistencyValidator.inputTypes());
+
+            for (var arg : template.getModelsMap().values())
+                if (arg.hasObjectId())
+                    loadRestrictedObject(jobState, arg.getObjectId(), List.of(ObjectType.MODEL));
+
+            jobState = lifecycle.loadResources(jobState);
+        }
+        catch (StatusRuntimeException e) {
+
+            if (e.getStatus().getCode() == Status.Code.NOT_FOUND)
+                throw new EConsistencyValidation("One or more items used in this job template could not be found");
+
+            throw e;
+        }
+
+        validator.validateConsistency(template, jobState.metadata, jobState.resources);
+
+        var client = lifecycle.configureClient(metaClient, jobState);
+
+        return isUpdate
+                ? client.updateObject(request)
+                : client.createObject(request);
+    }
+
+    // A restricted object is checked at its latest version, under whichever of its possible types it has
+    private void loadRestrictedObject(JobState jobState, String objectId, List<ObjectType> objectTypes) {
+
+        var client = lifecycle.configureClient(metaClient, jobState);
+
+        for (var selector : JobTemplateConsistencyValidator.restrictedObjectSelectors(objectId, objectTypes)) {
+
+            try {
+
+                var tag = client.readObject(MetadataReadRequest.newBuilder()
+                        .setTenant(jobState.tenant)
+                        .setSelector(selector)
+                        .build());
+
+                var objectKey = MetadataUtil.objectKey(tag.getHeader());
+
+                jobState.metadata.addToBundle(
+                        Map.of(MetadataUtil.objectKey(selector), tag.getHeader()),
+                        Map.of(objectKey, tag.getDefinition()),
+                        Map.of(objectKey, tag.toBuilder().clearDefinition().build()));
+
+                return;
+            }
+            catch (StatusRuntimeException e) {
+
+                var code = e.getStatus().getCode();
+
+                if (code != Status.Code.NOT_FOUND && code != Status.Code.FAILED_PRECONDITION)
+                    throw e;
+            }
+        }
+    }
+
+    private JobState clientCallState(String tenant, GrpcClientState clientState) {
+
+        var jobState = new JobState();
+
+        jobState.tenant = tenant;
+        jobState.clientState = clientState;
+        jobState.requestMetadata = RequestMetadata.get(Context.current());
+        jobState.userMetadata = UserMetadata.get(Context.current());
+
+        return jobState;
+    }
+
     public JobStatus getStatus(JobState jobState) {
 
         var status = JobStatus.newBuilder();
@@ -135,6 +326,30 @@ public class JobProcessor {
         }
 
         return status.build();
+    }
+
+    public JobStatus checkJob(JobStatusRequest request, TagSelector jobSelector, Optional<JobState> cachedJob) {
+
+        // Jobs are not removed when they finish, an instance may never see the job it polled finish
+        var now = clock.instant();
+        progressReads.entrySet().removeIf(entry -> pastRetention(entry.getValue(), now));
+
+        // A cached job is only reported to callers in its own tenant
+        if (cachedJob.isPresent() && cachedJob.get().tenant.equals(request.getTenant())) {
+
+            var status = getStatus(cachedJob.get());
+
+            if (!PROGRESS_STATUS.contains(status.getStatusCode()))
+                return status;
+
+            return readProgress(cachedJob.get())
+                    .map(progress -> status.toBuilder().setProgress(progress).build())
+                    .orElse(status);
+        }
+
+        var clientState = commonConcerns.prepareClientCall(Context.current());
+
+        return lifecycle.getStatusFromMetadata(request.getTenant(), jobSelector, clientState);
     }
 
     public JobState assembleAndValidate(JobState jobState) {
@@ -365,6 +580,144 @@ public class JobProcessor {
                 newState.statusMessage = "Job status could not be determined";
 
                 return newState;
+        }
+    }
+
+    void setClock(Clock clock) {
+        this.clock = clock;
+    }
+
+    Set<String> progressReadsHeld() {
+        return Set.copyOf(progressReads.keySet());
+    }
+
+    private Optional<JobProgress> readProgress(JobState jobState) {
+
+        var now = clock.instant();
+
+        if (jobState.jobConfig == null)
+            return Optional.empty();
+
+        var properties = jobState.jobConfig.getPropertiesMap();
+        var storageKey = properties.get(ConfigKeys.RESULT_STORAGE_LOCATION);
+        var progressPath = properties.get(ConfigKeys.RESULT_PROGRESS_PATH);
+
+        // Jobs submitted before progress existed have no progress path
+        if (storageKey == null || progressPath == null)
+            return Optional.empty();
+
+        // Polls inside the reuse time get the last outcome, whatever the number of callers
+        // Only the caller that replaces an expired entry reads the snapshot
+        while (true) {
+
+            var priorEntry = progressReads.get(jobState.jobKey);
+            var priorRead = priorEntry != null ? priorEntry.getNow(null) : null;
+
+            if (priorEntry != null && (priorRead == null || priorRead.reuseUntil.isAfter(now)))
+                return Optional.ofNullable(priorEntry.join().progress);
+
+            var nextEntry = new CompletableFuture<ProgressRead>();
+
+            var claimed = priorEntry != null
+                    ? progressReads.replace(jobState.jobKey, priorEntry, nextEntry)
+                    : progressReads.putIfAbsent(jobState.jobKey, nextEntry) == null;
+
+            if (claimed) {
+                var read = readAndComplete(jobState, storageKey, progressPath, priorRead, nextEntry, now);
+                return Optional.ofNullable(read.progress);
+            }
+        }
+    }
+
+    private ProgressRead readAndComplete(
+            JobState jobState, String storageKey, String progressPath,
+            ProgressRead priorRead, CompletableFuture<ProgressRead> entry, Instant now) {
+
+        // Callers waiting on the entry always get an outcome, even if the read throws
+        var read = priorRead != null
+                ? new ProgressRead(now, priorRead.progress, priorRead.snapshotSeen)
+                : new ProgressRead(now, null, false);
+
+        try {
+            read = readSnapshot(jobState, storageKey, progressPath, priorRead, now);
+            return read;
+        }
+        finally {
+            entry.complete(read);
+        }
+    }
+
+    private static boolean pastRetention(CompletableFuture<ProgressRead> entry, Instant now) {
+
+        var read = entry.getNow(null);
+
+        return read != null && read.retainUntil.isBefore(now);
+    }
+
+    private ProgressRead readSnapshot(
+            JobState jobState, String storageKey, String progressPath,
+            ProgressRead priorRead, Instant now) {
+
+        var snapshotSeen = priorRead != null && priorRead.snapshotSeen;
+        var priorProgress = priorRead != null ? priorRead.progress : null;
+
+        // One deadline covers the whole read, a deadline is absolute so it is applied per call
+        var deadline = Deadline.after(PROGRESS_READ_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+
+        try {
+
+            var clientState = commonConcerns.prepareClientCall(Context.ROOT);
+            var client = clientState.configureClient(storageClient);
+
+            // Reading a file that does not exist yet logs an error in the data service, so check first
+            if (!snapshotSeen) {
+
+                var existsRequest = StorageRequest.newBuilder()
+                        .setTenant(jobState.tenant)
+                        .setStorageKey(storageKey)
+                        .setStoragePath(progressPath)
+                        .build();
+
+                if (!client.withDeadline(deadline).exists(existsRequest).getExists())
+                    return new ProgressRead(now, null, false);
+            }
+
+            var readRequest = StorageReadRequest.newBuilder()
+                    .setTenant(jobState.tenant)
+                    .setStorageKey(storageKey)
+                    .setStoragePath(progressPath)
+                    .build();
+
+            var snapshot = client.withDeadline(deadline).readSmallFile(readRequest);
+
+            // A newer runtime may write fields this version does not know
+            var progress = configParser.parseConfig(
+                    snapshot.getContent().toByteArray(), ConfigFormat.JSON,
+                    JobProgress.class, /* leniency = */ true);
+
+            return new ProgressRead(now, progress, true);
+        }
+        catch (ETrac | StatusRuntimeException e) {
+
+            // A missing or partly written snapshot is normal while a job runs, the last snapshot read is kept
+            log.debug("Job progress not available for [{}]: {}", jobState.jobKey, e.getMessage());
+
+            return new ProgressRead(now, priorProgress, snapshotSeen);
+        }
+    }
+
+    private static final class ProgressRead {
+
+        final Instant reuseUntil;
+        final Instant retainUntil;
+        final JobProgress progress;
+        final boolean snapshotSeen;
+
+        ProgressRead(Instant readTime, JobProgress progress, boolean snapshotSeen) {
+            this.reuseUntil = readTime.plus(PROGRESS_REUSE_TIME);
+            this.retainUntil = readTime.plus(PROGRESS_RETENTION_TIME);
+            this.progress = progress;
+            this.snapshotSeen = snapshotSeen;
         }
     }
 

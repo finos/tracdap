@@ -79,6 +79,7 @@ public class SampleMetadata {
             case RESOURCE: return dummyResourceDef();
             case CREDENTIAL: return dummyCredentialDef();
             case IDENTITY: return dummyIdentityDef();
+            case JOB_TEMPLATE: return dummyJobTemplateDef();
 
             default:
                 throw new RuntimeException("No dummy data available for object type " + objectType.name());
@@ -110,6 +111,7 @@ public class SampleMetadata {
             case RESOURCE: return nextResourceDef(definition);
             case CREDENTIAL: return nextCredentialDef(definition);
             case IDENTITY: return nextIdentityDef(definition);
+            case JOB_TEMPLATE: return nextJobTemplateDef(definition);
 
             case FLOW:
             case JOB:
@@ -140,6 +142,7 @@ public class SampleMetadata {
             case FILE: return nextBadFileDef(definition);
             case CONFIG: return nextBadConfigDef(definition);
             case RESOURCE: return nextBadResourceDef(definition);
+            case JOB_TEMPLATE: return nextBadJobTemplateDef(definition);
 
             case FLOW:
             case JOB:
@@ -582,6 +585,60 @@ public class SampleMetadata {
                 .setCredential(origDef.getCredential().toBuilder()
                 .putProperties("clientId", "updated_client_id")
                 .putSecrets("clientSecret", "updated_secret_alias"))
+                .build();
+    }
+
+    public static ObjectDefinition dummyJobTemplateDef() {
+
+        // The template will be invalid because the model ID it points to does not exist!
+        // Ok for e.g. DAL testing, but will fail metadata validation
+
+        var targetSelector = TagSelector.newBuilder()
+                .setObjectType(ObjectType.MODEL)
+                .setObjectId(UuidFactory.DEFAULT.allocate().toString())
+                .setObjectVersion(1)
+                .setLatestTag(true);
+
+        return ObjectDefinition.newBuilder()
+                .setObjectType(ObjectType.JOB_TEMPLATE)
+                .setJobTemplate(JobTemplateDefinition.newBuilder()
+                .setJob(JobDefinition.newBuilder()
+                .setJobType(JobType.RUN_MODEL)
+                .setRunModel(RunModelJob.newBuilder()
+                .setModel(targetSelector)))
+                .putParameters("reporting_date", JobTemplateParameter.newBuilder()
+                .setTarget("reporting_date")
+                .setLabel("Reporting date")
+                .build()))
+                .build();
+    }
+
+    public static ObjectDefinition nextJobTemplateDef(ObjectDefinition origDef) {
+
+        return origDef.toBuilder()
+                .setJobTemplate(origDef.getJobTemplate().toBuilder()
+                .putParameters("reporting_date", JobTemplateParameter.newBuilder()
+                .setTarget("reporting_date")
+                .setLabel("Reporting date, updated")
+                .build()))
+                .build();
+    }
+
+    public static ObjectDefinition nextBadJobTemplateDef(ObjectDefinition origDef) {
+
+        // A different model is a new template
+
+        var template = origDef.getJobTemplate();
+        var job = template.getJob();
+
+        var otherModel = job.getRunModel().getModel().toBuilder()
+                .setObjectId(UuidFactory.DEFAULT.allocate().toString());
+
+        return origDef.toBuilder()
+                .setJobTemplate(template.toBuilder()
+                .setJob(job.toBuilder()
+                .setRunModel(job.getRunModel().toBuilder()
+                .setModel(otherModel))))
                 .build();
     }
 

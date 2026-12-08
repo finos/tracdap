@@ -23,6 +23,7 @@ import org.finos.tracdap.api.MetadataWriteBatchRequest;
 import org.finos.tracdap.api.MetadataWriteBatchResponse;
 import org.finos.tracdap.api.internal.InternalMetadataApiGrpc;
 import org.finos.tracdap.api.internal.RuntimeJobStatus;
+import org.finos.tracdap.common.config.ConfigKeys;
 import org.finos.tracdap.common.config.ConfigManager;
 import org.finos.tracdap.common.metadata.MetadataCodec;
 import org.finos.tracdap.common.metadata.MetadataConstants;
@@ -407,6 +408,73 @@ public class JobProcessorHelpersTest {
     }
 
     @Test
+    void buildJobConfig_templateNotSentToRuntime() {
+
+        var templateId = SampleMetadata.newHeader(ObjectType.JOB_TEMPLATE);
+        var templateSelector = MetadataUtil.selectorFor(templateId);
+        var templateKey = MetadataUtil.objectKey(templateId);
+
+        var jobState = configJobState(null);
+        jobState.definition = jobState.definition.toBuilder().setTemplate(templateSelector).build();
+        jobState.metadata.addToBundle(
+                Map.of(MetadataUtil.objectKey(templateSelector), templateId),
+                Map.of(templateKey, ObjectDefinition.newBuilder().setObjectType(ObjectType.JOB_TEMPLATE).build()),
+                Map.of(templateKey, Tag.newBuilder().setHeader(templateId).build()));
+
+        var jobTag = jobTag(jobState.jobId, Map.of("job_tag", "monthly_run")).toBuilder()
+                .putAttrs(MetadataConstants.TRAC_JOB_TEMPLATE_ATTR, MetadataCodec.encodeValue(templateId.getObjectId()))
+                .putAttrs(MetadataConstants.TRAC_JOB_TEMPLATE_VERSION_ATTR, MetadataCodec.encodeValue(templateId.getObjectVersion()))
+                .build();
+
+        jobState.metadata.addToBundle(Map.of(), Map.of(), Map.of(jobState.jobKey, jobTag));
+
+        var newState = helpers.buildJobConfig(jobState);
+        var jobConfig = newState.jobConfig;
+
+        Assertions.assertFalse(jobConfig.getJob().hasTemplate());
+        Assertions.assertFalse(jobConfig.containsObjectMapping(MetadataUtil.objectKey(templateSelector)));
+        Assertions.assertFalse(jobConfig.containsObjects(templateKey));
+        Assertions.assertFalse(jobConfig.containsTags(templateKey));
+
+        var sentTag = jobConfig.getTagsOrThrow(jobState.jobKey);
+        Assertions.assertFalse(sentTag.containsAttrs(MetadataConstants.TRAC_JOB_TEMPLATE_ATTR));
+        Assertions.assertFalse(sentTag.containsAttrs(MetadataConstants.TRAC_JOB_TEMPLATE_VERSION_ATTR));
+        Assertions.assertTrue(sentTag.containsAttrs("job_tag"));
+
+        // The job state keeps the template, it is needed to stamp the job outputs
+        Assertions.assertEquals(templateSelector, newState.definition.getTemplate());
+    }
+
+    @Test
+    void processJobResult_templateOnOutputs() {
+
+        var templateId = SampleMetadata.newHeader(ObjectType.JOB_TEMPLATE);
+
+        var runtimeResult = runtimeResult(JobStatusCode.FAILED, "Model failed", true);
+        var jobState = jobState(JobStatusCode.FAILED, "Executor message", runtimeResult);
+        jobState.runtimeStatus = executorStatus(JobStatusCode.FAILED);
+        jobState.definition = JobDefinition.newBuilder()
+                .setJobType(JobType.RUN_MODEL)
+                .setTemplate(MetadataUtil.selectorFor(templateId))
+                .build();
+
+        helpers.processJobResult(jobState);
+
+        for (var objectId : List.of(logFileId, logStorageId)) {
+
+            var attrs = jobState.jobResult.getAttrsOrThrow(MetadataUtil.objectKey(objectId)).getAttrsList();
+
+            Assertions.assertTrue(attrs.stream().anyMatch(attr ->
+                    attr.getAttrName().equals(MetadataConstants.TRAC_JOB_TEMPLATE_ATTR) &&
+                    MetadataCodec.decodeStringValue(attr.getValue()).equals(templateId.getObjectId())));
+
+            Assertions.assertTrue(attrs.stream().anyMatch(attr ->
+                    attr.getAttrName().equals(MetadataConstants.TRAC_JOB_TEMPLATE_VERSION_ATTR) &&
+                    MetadataCodec.decodeIntegerValue(attr.getValue()) == templateId.getObjectVersion()));
+        }
+    }
+
+    @Test
     void buildJobConfig_noContextUnchanged() {
 
         var jobState = configJobState(null);
@@ -415,6 +483,23 @@ public class JobProcessorHelpersTest {
         Assertions.assertEquals(jobState.definition, newState.jobConfig.getJob());
         Assertions.assertEquals(jobState.metadata.getObjects(), newState.jobConfig.getObjectsMap());
         Assertions.assertEquals(jobState.metadata.getObjectMapping(), newState.jobConfig.getObjectMappingMap());
+    }
+
+    @Test
+    void buildJobConfig_progressPathBesideResult() {
+
+        var jobState = configJobState(null);
+        var newState = helpers.buildJobConfig(jobState);
+
+        var properties = newState.jobConfig.getPropertiesMap();
+        var jobTimestamp = MetadataCodec.decodeDatetime(jobState.jobId.getObjectTimestamp());
+        var jobFolder = String.format("%d/%s/%s/",
+                jobTimestamp.getYear(),
+                MetadataCodec.ISO_DATE_FORMAT.format(jobTimestamp.toLocalDate()),
+                jobState.jobKey);
+
+        Assertions.assertEquals(jobFolder + "trac_job_result.json", properties.get(ConfigKeys.RESULT_STORAGE_PATH));
+        Assertions.assertEquals(jobFolder + "trac_job_progress.json", properties.get(ConfigKeys.RESULT_PROGRESS_PATH));
     }
 
     @Test
