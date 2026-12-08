@@ -115,6 +115,16 @@ class PythonGuardRailsTest(unittest.TestCase):
         self.assertEqual(1, module_globals["y"])
         self.assertEqual(2, module_globals["z"])
 
+    def test_exec_outside_model_class_body(self):
+
+        class Generated:
+            base = 20
+            exec("generated = base + 1")
+            doubled = eval("generated * 2")
+
+        self.assertEqual(21, Generated.generated)  # noqa
+        self.assertEqual(42, Generated.doubled)
+
     def test_exec_outside_model_explicit_namespace(self):
 
         error = ValueError("caller")

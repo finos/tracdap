@@ -190,9 +190,10 @@ class PythonGuardRails:
         if globals_ is None:
             globals_ = caller_frame.f_globals
             if locals_ is None:
-                # Function locals are a snapshot, as for the real function, module locals are the module globals
+                # Function locals are a snapshot, as for the real function
+                # Module and class bodies pass their own namespace, so names defined by the call are kept
                 locals_ = caller_frame.f_locals
-                if locals_ is not globals_:
+                if caller_frame.f_code.co_flags & inspect.CO_OPTIMIZED:
                     locals_ = dict(locals_)
 
         return func(source, globals_, locals_, **kwargs)

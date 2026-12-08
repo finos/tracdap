@@ -17,6 +17,7 @@
 
 package org.finos.tracdap.svc.orch.service;
 
+import org.finos.tracdap.api.JobStatus;
 import org.finos.tracdap.api.JobStatusRequest;
 import org.finos.tracdap.api.MetadataReadRequest;
 import org.finos.tracdap.api.MetadataWriteBatchRequest;
@@ -70,7 +71,9 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 
@@ -713,6 +716,58 @@ public class JobProcessorTest {
         finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void checkJob_progressOneReadForConcurrentPolls() throws Exception {
+
+        snapshotExists(true);
+        snapshotReturns(progressJson());
+
+        var jobState = runningJob(true);
+        processor.checkJob(statusRequest(SampleMetadata.TEST_TENANT), jobSelector(), Optional.of(jobState));
+
+        // After the reuse time, the next read is held open while other callers poll the same job
+        var readStarted = new CountDownLatch(1);
+        var releaseRead = new CountDownLatch(1);
+        var snapshot = ByteString.copyFrom(progressJson(), StandardCharsets.UTF_8);
+
+        Mockito.when(storageClient.readSmallFile(ArgumentMatchers.any(StorageReadRequest.class))).thenAnswer(call -> {
+            readStarted.countDown();
+            releaseRead.await(10, TimeUnit.SECONDS);
+            return StorageReadResponse.newBuilder().setContent(snapshot).build();
+        });
+
+        clock.advance(PROGRESS_REUSE);
+
+        Callable<JobStatus> poll = () -> processor.checkJob(
+                statusRequest(SampleMetadata.TEST_TENANT), jobSelector(), Optional.of(jobState));
+
+        var pool = Executors.newFixedThreadPool(8);
+
+        try {
+
+            var polls = new ArrayList<Future<JobStatus>>();
+            polls.add(pool.submit(poll));
+
+            Assertions.assertTrue(readStarted.await(10, TimeUnit.SECONDS));
+
+            for (var i = 1; i < 8; i++)
+                polls.add(pool.submit(poll));
+
+            Thread.sleep(200);
+            releaseRead.countDown();
+
+            for (var result : polls)
+                Assertions.assertEquals(sampleProgress(), result.get(10, TimeUnit.SECONDS).getProgress());
+        }
+        finally {
+            releaseRead.countDown();
+            pool.shutdownNow();
+        }
+
+        Mockito.verify(storageClient, Mockito.times(1)).exists(ArgumentMatchers.any(StorageRequest.class));
+        Mockito.verify(storageClient, Mockito.times(2)).readSmallFile(ArgumentMatchers.any());
     }
 
     private JobStatusRequest statusRequest(String tenant) {

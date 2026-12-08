@@ -202,7 +202,7 @@ enum JobLogSource {
  */
 message JobProgress {
 
-  /// Steps that have started; a step that hasn't started yet has no entry
+  /// Steps that have started or been skipped; a step that is still waiting to run has no entry
   repeated JobStepStatus steps = 1;
 
   /// Recent entries from the job log, oldest first

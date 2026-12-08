@@ -63,6 +63,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -101,8 +102,9 @@ public class JobProcessor {
     // TODO: Refactor into this class
     private final JobProcessorHelpers lifecycle;
 
-    // checkJob runs on any orch-svc thread, entries are replaced whole and never changed in place
-    private final ConcurrentHashMap<String, ProgressRead> progressReads = new ConcurrentHashMap<>();
+    // checkJob runs on any orch-svc thread, entries are replaced whole and completed once, never changed after
+    // A read in progress is an incomplete entry, callers that poll meanwhile wait for its outcome
+    private final ConcurrentHashMap<String, CompletableFuture<ProgressRead>> progressReads = new ConcurrentHashMap<>();
     private Clock clock = Clock.systemUTC();
 
 
@@ -330,7 +332,7 @@ public class JobProcessor {
 
         // Jobs are not removed when they finish, an instance may never see the job it polled finish
         var now = clock.instant();
-        progressReads.entrySet().removeIf(entry -> entry.getValue().retainUntil.isBefore(now));
+        progressReads.entrySet().removeIf(entry -> pastRetention(entry.getValue(), now));
 
         // A cached job is only reported to callers in its own tenant
         if (cachedJob.isPresent() && cachedJob.get().tenant.equals(request.getTenant())) {
@@ -605,16 +607,51 @@ public class JobProcessor {
             return Optional.empty();
 
         // Polls inside the reuse time get the last outcome, whatever the number of callers
-        var priorRead = progressReads.get(jobState.jobKey);
+        // Only the caller that replaces an expired entry reads the snapshot
+        while (true) {
 
-        if (priorRead != null && priorRead.reuseUntil.isAfter(now))
-            return Optional.ofNullable(priorRead.progress);
+            var priorEntry = progressReads.get(jobState.jobKey);
+            var priorRead = priorEntry != null ? priorEntry.getNow(null) : null;
 
-        var read = readSnapshot(jobState, storageKey, progressPath, priorRead, now);
+            if (priorEntry != null && (priorRead == null || priorRead.reuseUntil.isAfter(now)))
+                return Optional.ofNullable(priorEntry.join().progress);
 
-        progressReads.put(jobState.jobKey, read);
+            var nextEntry = new CompletableFuture<ProgressRead>();
 
-        return Optional.ofNullable(read.progress);
+            var claimed = priorEntry != null
+                    ? progressReads.replace(jobState.jobKey, priorEntry, nextEntry)
+                    : progressReads.putIfAbsent(jobState.jobKey, nextEntry) == null;
+
+            if (claimed) {
+                var read = readAndComplete(jobState, storageKey, progressPath, priorRead, nextEntry, now);
+                return Optional.ofNullable(read.progress);
+            }
+        }
+    }
+
+    private ProgressRead readAndComplete(
+            JobState jobState, String storageKey, String progressPath,
+            ProgressRead priorRead, CompletableFuture<ProgressRead> entry, Instant now) {
+
+        // Callers waiting on the entry always get an outcome, even if the read throws
+        var read = priorRead != null
+                ? new ProgressRead(now, priorRead.progress, priorRead.snapshotSeen)
+                : new ProgressRead(now, null, false);
+
+        try {
+            read = readSnapshot(jobState, storageKey, progressPath, priorRead, now);
+            return read;
+        }
+        finally {
+            entry.complete(read);
+        }
+    }
+
+    private static boolean pastRetention(CompletableFuture<ProgressRead> entry, Instant now) {
+
+        var read = entry.getNow(null);
+
+        return read != null && read.retainUntil.isBefore(now);
     }
 
     private ProgressRead readSnapshot(
