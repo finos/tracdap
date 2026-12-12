@@ -30,6 +30,8 @@ import org.finos.tracdap.test.helpers.ResourceHelpers;
 import com.google.protobuf.Message;
 import com.google.protobuf.util.JsonFormat;
 
+import org.apache.logging.log4j.Level;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -100,6 +102,30 @@ public class RestProxyTest {
         Assertions.assertFalse(responseMessage.getProduction());
 
         System.out.println("Platform info says TRAC version = " + responseMessage.getTracVersion());
+    }
+
+    @Test
+    void restCallsDoNotLogFrames() throws Exception {
+
+        // Frame logs include the request headers, so they would expose the caller's auth token
+
+        try (var frameLog = LogCapture.attach("io.netty.handler.codec.http2", Level.INFO)) {
+
+            var method = "/trac-meta/api/v1/trac/platform-info";
+
+            var request = HttpRequest.newBuilder()
+                    .GET()
+                    .uri(new URI("http://localhost:" + TEST_GW_PORT + method))
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .header("accept", "application/json")
+                    .timeout(Duration.ofMillis(TEST_TIMEOUT))
+                    .build();
+
+            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+            Assertions.assertEquals(200, response.statusCode());
+            Assertions.assertEquals(List.of(), frameLog.messages());
+        }
     }
 
     @Test
