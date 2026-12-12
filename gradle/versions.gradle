@@ -27,7 +27,7 @@ ext {
 
     // Core platform technologies
     netty_version = '4.1.138.Final'
-    guava_version = '33.4.8-jre'
+    guava_version = '33.8.0-jre'
     gson_version = '2.13.1'
     proto_version = '4.31.1'
     grpc_version = '1.74.0'
