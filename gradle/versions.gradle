@@ -27,7 +27,7 @@ ext {
 
     // Core platform technologies
     netty_version = '4.1.138.Final'
-    guava_version = '33.4.8-jre'
+    guava_version = '33.8.0-jre'
     gson_version = '2.13.1'
     proto_version = '4.31.1'
     grpc_version = '1.74.0'
@@ -53,7 +53,7 @@ ext {
     mysql_version = '8.4.0'
     mariadb_version = '3.4.0'
     postgresql_version = '42.7.13'
-    sqlserver_version = '13.2.1.jre11'
+    sqlserver_version = '13.6.3.jre11'
     oracle_version = '19.22.0.0'
 
     // JDBC Connection pool
