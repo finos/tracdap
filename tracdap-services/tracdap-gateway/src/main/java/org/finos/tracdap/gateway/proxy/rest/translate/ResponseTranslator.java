@@ -90,6 +90,9 @@ public class ResponseTranslator {
             case UNAVAILABLE:
                 return HttpResponseStatus.SERVICE_UNAVAILABLE;
 
+            case RESOURCE_EXHAUSTED:
+                return HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE;
+
             default:
                 // For unrecognised errors, send error code 500 with no message
                 return HttpResponseStatus.INTERNAL_SERVER_ERROR;

@@ -49,8 +49,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Random;
 
 import static org.finos.tracdap.test.concurrent.ConcurrentTestHelpers.getResultOf;
 import static org.finos.tracdap.test.concurrent.ConcurrentTestHelpers.waitFor;
@@ -673,6 +675,109 @@ public class RestDataApiTest {
         var downloadContent2 = downloadResponse2.body();
 
         Assertions.assertArrayEquals(updatedContent, downloadContent2);
+    }
+
+    @Test
+    void smallDatasetOverOneMiB() throws Exception {
+
+        // A request message larger than the service's initial HTTP/2 flow control window (1 MiB in grpc-java)
+
+        var largeData = Files.readAllBytes(tracRepoDir.resolve(LARGE_TEST_FILE));
+        var cutoff = 2 * 1024 * 1024;
+        while (largeData[cutoff - 1] != '\n') cutoff++;
+        var createDataBytes = Arrays.copyOf(largeData, cutoff);
+
+        var createSchemaJson = JsonFormat.printer().print(SampleData.BASIC_TABLE_SCHEMA);
+        var createRequestJson = "{\n" +
+                "    \"schema\": " + createSchemaJson + ",\n" +
+                "    \"format\": \"text/csv\",\n" +
+                "    \"content\": \"" + Base64.getEncoder().encodeToString(createDataBytes) + "\"\n" +
+                "}";
+
+        var createResponse = postJson("/trac-data/api/v1/ACME_CORP/create-small-dataset", createRequestJson);
+        Assertions.assertEquals(200, createResponse.statusCode());
+
+        var dataId = parseJson(createResponse.body(), TagHeader.class);
+        var dataSelectorJson = JsonFormat.printer().print(selectorForTag(dataId));
+        var readRequestJson = "{ \"selector\": " + dataSelectorJson + ", \"format\": \"text/csv\" }";
+
+        var readResponse = postJson("/trac-data/api/v1/ACME_CORP/read-small-dataset", readRequestJson);
+        Assertions.assertEquals(200, readResponse.statusCode());
+
+        var readResponseContent = parseJson(readResponse.body(), DataReadResponse.class).getContent().toByteArray();
+
+        var nCreatedLines = new String(createDataBytes).split("\n").length;
+        var nResponseLines = new String(readResponseContent).split("\n").length;
+
+        Assertions.assertEquals(nCreatedLines, nResponseLines);
+    }
+
+    @Test
+    void smallFileOverOneMiB() throws Exception {
+
+        var createFileBytes = new byte[2 * 1024 * 1024];
+        new Random(56).nextBytes(createFileBytes);
+
+        var createResponse = postJson("/trac-data/api/v1/ACME_CORP/create-small-file", smallFileRequest(createFileBytes));
+        Assertions.assertEquals(200, createResponse.statusCode());
+
+        var fileId = parseJson(createResponse.body(), TagHeader.class);
+        var fileSelectorJson = JsonFormat.printer().print(selectorForTag(fileId));
+        var readRequestJson = "{ \"selector\": " + fileSelectorJson + " }";
+
+        var readResponse = postJson("/trac-data/api/v1/ACME_CORP/read-small-file", readRequestJson);
+        Assertions.assertEquals(200, readResponse.statusCode());
+
+        var readResponseContent = parseJson(readResponse.body(), FileReadResponse.class).getContent().toByteArray();
+
+        Assertions.assertArrayEquals(createFileBytes, readResponseContent);
+    }
+
+    @Test
+    void smallFileOverMessageLimit() throws Exception {
+
+        // Over the services' 4 MiB gRPC message limit, but within the gateway's limit on the request body
+
+        var createFileBytes = new byte[5 * 1024 * 1024];
+        new Random(56).nextBytes(createFileBytes);
+
+        var createResponse = postJson("/trac-data/api/v1/ACME_CORP/create-small-file", smallFileRequest(createFileBytes));
+        Assertions.assertEquals(413, createResponse.statusCode());
+    }
+
+    @Test
+    void smallFileOverRequestLimit() throws Exception {
+
+        var createFileBytes = new byte[9 * 1024 * 1024];
+        new Random(56).nextBytes(createFileBytes);
+
+        var createResponse = postJson("/trac-data/api/v1/ACME_CORP/create-small-file", smallFileRequest(createFileBytes));
+        Assertions.assertEquals(413, createResponse.statusCode());
+        Assertions.assertTrue(createResponse.body().contains("too large"));
+    }
+
+    private String smallFileRequest(byte[] content) {
+
+        return "{\n" +
+                "    \"name\": \"random_bytes.dat\",\n" +
+                "    \"mimeType\": \"application/octet-stream\",\n" +
+                "    \"size\": " + content.length + ",\n" +
+                "    \"content\": \"" + Base64.getEncoder().encodeToString(content) + "\"\n" +
+                "}";
+    }
+
+    private HttpResponse<String> postJson(String method, String requestJson) throws Exception {
+
+        var request = HttpRequest.newBuilder()
+                .POST(HttpRequest.BodyPublishers.ofString(requestJson))
+                .uri(new URI("http://localhost:" + TEST_GW_PORT + method))
+                .version(HttpClient.Version.HTTP_1_1)
+                .header("content-type", "application/json")
+                .header("accept", "application/json")
+                .timeout(Duration.ofMillis(TEST_TIMEOUT))
+                .build();
+
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
     @SuppressWarnings("unchecked")
