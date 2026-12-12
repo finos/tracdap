@@ -2513,6 +2513,44 @@ abstract class MetadataWriteApiTest {
     }
 
     @Test
+    void preallocateObjectBatch_reservedAttrs() {
+
+        var reservedAttr = TagUpdate.newBuilder()
+                .setAttrName("trac_anything_reserved")
+                .setValue(MetadataCodec.encodeValue(1.0))
+                .build();
+
+        var preallocateRequest = MetadataWriteBatchRequest.newBuilder()
+                .setTenant(TEST_TENANT)
+                .addPreallocateIds(MetadataWriteRequest.newBuilder()
+                        .setObjectType(ObjectType.CUSTOM)
+                        .addTagUpdates(reservedAttr))
+                .build();
+
+        var preallocateError = assertThrows(StatusRuntimeException.class, () -> publicApi.writeBatch(preallocateRequest));
+        assertEquals(Status.Code.INVALID_ARGUMENT, preallocateError.getStatus().getCode());
+
+        var preallocatedHeader = internalApi.writeBatch(preallocateRequest).getPreallocateIds(0);
+
+        var createRequest = MetadataWriteBatchRequest.newBuilder()
+                .setTenant(TEST_TENANT)
+                .addCreatePreallocatedObjects(MetadataWriteRequest.newBuilder()
+                        .setObjectType(ObjectType.CUSTOM)
+                        .setPriorVersion(selectorForTag(preallocatedHeader))
+                        .setDefinition(SampleMetadata.dummyDefinitionForType(ObjectType.CUSTOM))
+                        .addTagUpdates(reservedAttr))
+                .build();
+
+        // Setting reserved attributes is allowed through the internal API but not the public API,
+        // for preallocation items in a batch as for the other batch items
+
+        var createError = assertThrows(StatusRuntimeException.class, () -> publicApi.writeBatch(createRequest));
+        assertEquals(Status.Code.INVALID_ARGUMENT, createError.getStatus().getCode());
+
+        assertDoesNotThrow(() -> internalApi.writeBatch(createRequest));
+    }
+
+    @Test
     void preallocateObjectBatch_idNotReserved() {
 
         // To save a preallocated object, the ID must first be reserved
