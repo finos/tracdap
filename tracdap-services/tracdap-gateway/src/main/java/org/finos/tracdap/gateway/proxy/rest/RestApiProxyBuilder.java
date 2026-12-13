@@ -73,12 +73,17 @@ public class RestApiProxyBuilder extends ChannelInitializer<Channel> {
                 routeConfig.getConfig().getTarget().getHost(),
                 routeConfig.getConfig().getTarget().getPort());
 
-        var http2Codec = Http2FrameCodecBuilder.forClient()
-                .frameLogger(new Http2FrameLogger(LogLevel.INFO))
+        var http2CodecBuilder = Http2FrameCodecBuilder.forClient()
                 .initialSettings(initialSettings)
                 .autoAckSettingsFrame(true)
-                .autoAckPingFrame(true)
-                .build();
+                .autoAckPingFrame(true);
+
+        // For trace logging, add an HTTP/2 frame logger
+        // Use DEBUG level, setting log level = TRACE on the frame logger logs the content of data frames
+        if (log.isTraceEnabled())
+            http2CodecBuilder.frameLogger(new Http2FrameLogger(LogLevel.DEBUG));
+
+        var http2Codec = http2CodecBuilder.build();
 
         var http2FlowControl = new Http2FlowControl(connId, target, initialSettings);
 
