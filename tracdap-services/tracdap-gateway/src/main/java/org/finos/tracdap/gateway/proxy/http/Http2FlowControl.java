@@ -273,6 +273,20 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
             throw new ETracInternal(message);
         }
 
+        if (state.cancelled) {
+            promise.setFailure(new ENetworkHttp(HttpResponseStatus.BAD_GATEWAY.code(), "Data was not fully sent"));
+            return;
+        }
+
+        // A frame larger than the stream's initial window would wait in the queue indefinitely
+        if (frameSize > outboundSettings.initialWindowSize()) {
+            var message = String.format(
+                    "HTTP/2 data frame of [%d] bytes is larger than the flow control window for stream [%d]",
+                    frameSize, dataFrame.stream().id());
+            log.error("conn = {}, target = {}, {}", connId, target, message);
+            throw new ETracInternal(message);
+        }
+
         // Frame will be consumed, so retain it now
         dataFrame.retain();
 
@@ -391,6 +405,9 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
         if (headersFrame.stream().state() == Http2Stream.State.CLOSED) {
             destroyStreamState(headersFrame.stream());
         }
+        else if (headersFrame.isEndStream()) {
+            cancelQueuedData(ctx, headersFrame.stream());
+        }
     }
 
     private void processInboundData(ChannelHandlerContext ctx, Http2DataFrame dataFrame) {
@@ -419,6 +436,29 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
         if (dataFrame.stream().state() == Http2Stream.State.CLOSED) {
             destroyStreamState(dataFrame.stream());
         }
+        else if (dataFrame.isEndStream()) {
+            cancelQueuedData(ctx, dataFrame.stream());
+        }
+    }
+
+    private void cancelQueuedData(ChannelHandlerContext ctx, Http2FrameStream stream) {
+
+        // The remote side has ended the stream, so outbound data still in the queue will never be read
+        // The stream is reset and any data written to it later is discarded
+
+        var state = streams.get(stream);
+
+        if (state == null || state.writeQueue.isEmpty())
+            return;
+
+        if (log.isDebugEnabled())
+            log.debug("conn = {}, target = {}, cancel outbound stream [{}], remote side has ended", connId, target, stream.id());
+
+        state.cancelled = true;
+        discardQueue(state);
+
+        ctx.write(new DefaultHttp2ResetFrame(Http2Error.CANCEL).stream(stream));
+        ctx.flush();
     }
 
     private void processPing(ChannelHandlerContext ctx, Http2PingFrame pingFrame) {
@@ -586,6 +626,7 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
 
         int writeWindow;
         Queue<Map.Entry<Http2Frame, ChannelPromise>> writeQueue;
+        boolean cancelled;
     }
 
     private void createStreamState(Http2FrameStream stream) {
@@ -614,25 +655,28 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
             return;
         }
 
+        if (!state.writeQueue.isEmpty()) {
+            log.warn("conn = {}, target = {}, stream [{}] destroyed before all data had been sent", connId, target, stream.id());
+            discardQueue(state);
+        }
+    }
+
+    private void discardQueue(StreamState state) {
+
         var queueMsg = state.writeQueue.poll();
 
-        if (queueMsg != null) {
+        while (queueMsg != null) {
 
-            log.warn("conn = {}, target = {}, stream [{}] destroyed before all data had been sent", connId, target, stream.id());
+            var frame = queueMsg.getKey();
+            var promise = queueMsg.getValue();
 
-            do {
-                var frame = queueMsg.getKey();
-                var promise = queueMsg.getValue();
+            var message = "Data was not fully sent";
+            var error = new ENetworkHttp(HttpResponseStatus.BAD_GATEWAY.code(), message);
 
-                var message = "Data was not fully sent";
-                var error = new ENetworkHttp(HttpResponseStatus.BAD_GATEWAY.code(), message);
+            ReferenceCountUtil.release(frame);
+            promise.setFailure(error);
 
-                ReferenceCountUtil.release(frame);
-                promise.setFailure(error);
-
-                queueMsg = state.writeQueue.poll();
-
-            } while (queueMsg != null);
+            queueMsg = state.writeQueue.poll();
         }
     }
 
