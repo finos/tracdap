@@ -21,6 +21,7 @@ import org.finos.tracdap.api.DownloadResponse;
 import org.finos.tracdap.common.exception.*;
 import org.finos.tracdap.common.util.LoggingHelpers;
 import org.finos.tracdap.gateway.proxy.grpc.GrpcUtils;
+import org.finos.tracdap.gateway.proxy.http.Http2FlowControl;
 
 import io.grpc.Status;
 import io.netty.buffer.ByteBuf;
@@ -58,6 +59,12 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
             HttpHeaderNames.CONTENT_TYPE.toString(),
             HttpHeaderNames.CONTENT_LENGTH.toString(),
             HttpHeaderNames.CONTENT_ENCODING.toString());
+
+    // Request bodies are held in memory and translated to a single gRPC message
+    // The services accept messages up to 4 MiB (the grpc-java default), base64 content in JSON is a third larger
+    private static final int MAX_REQUEST_SIZE = 8 * 1024 * 1024;
+
+    private static final int MAX_DATA_FRAME_SIZE = Http2FlowControl.HTTP2_DEFAULT_MAX_FRAME_SIZE;
 
     private static final ThreadLocal<Logger> logMap = new ThreadLocal<>();
     private final Logger log = LoggingHelpers.threadLocalLogger(this, logMap);
@@ -111,12 +118,22 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
 
                 var dataFrame = (Http2DataFrame) frame;
 
-                if (dataFrame.content() != null && dataFrame.content().readableBytes() > 0) {
+                // Once a request is too large, the rest of its content is discarded
+                if (!state.requestTooLarge && dataFrame.content() != null && dataFrame.content().readableBytes() > 0) {
+
                     ReferenceCountUtil.retain(dataFrame.content());
                     state.requestContent.addComponent(true, dataFrame.content());
+
+                    if (state.requestContent.readableBytes() > MAX_REQUEST_SIZE) {
+                        state.requestTooLarge = true;
+                        state.requestContent.release();
+                        state.requestContent = null;
+                    }
                 }
 
-                if (dataFrame.isEndStream())
+                if (dataFrame.isEndStream() && state.requestTooLarge)
+                    rejectRequestTooLarge(state, ctx, promise);
+                else if (dataFrame.isEndStream())
                     dispatchRequest(state, ctx, promise);
                 else
                     promise.setSuccess();
@@ -249,10 +266,22 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
             var lpm = GrpcUtils.encodeLpm(grpcMessage, ctx.alloc());
 
             var headersFrame = new DefaultHttp2HeadersFrame(grpcHeaders).stream(state.stream);
-            var dataFrame = new DefaultHttp2DataFrame(lpm, true).stream(state.stream);
-
             ctx.write(headersFrame);
-            ctx.write(dataFrame, promise);
+
+            // Flow control only sends a data frame when the whole frame fits in the stream's window
+            try {
+
+                while (lpm.readableBytes() > MAX_DATA_FRAME_SIZE) {
+                    var slice = lpm.readRetainedSlice(MAX_DATA_FRAME_SIZE);
+                    ctx.write(new DefaultHttp2DataFrame(slice).stream(state.stream));
+                }
+
+                var lastSlice = lpm.readRetainedSlice(lpm.readableBytes());
+                ctx.write(new DefaultHttp2DataFrame(lastSlice, true).stream(state.stream), promise);
+            }
+            finally {
+                lpm.release();
+            }
         }
         catch (EInputValidation error) {
 
@@ -275,6 +304,22 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
                 state.requestContent = null;
             }
         }
+    }
+
+    private void rejectRequestTooLarge(RestApiCallState state, ChannelHandlerContext ctx, ChannelPromise promise) {
+
+        var errorCode = HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE;
+        var errorMessage = String.format(
+                "Request is too large for the REST API (the limit is %d MiB)",
+                MAX_REQUEST_SIZE / (1024 * 1024));
+
+        log.warn("Bad request in REST API: {}", errorMessage);
+
+        sendErrorResponse(state.stream, ctx, errorCode, errorMessage);
+        promise.setFailure(new ENetworkHttp(errorCode.code(), errorMessage));
+
+        state.responseContent.release();
+        state.responseContent = null;
     }
 
     private void dispatchUnaryResponse(RestApiCallState state, ChannelHandlerContext ctx) {
@@ -578,6 +623,7 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
 
         Http2Headers requestHeaders;
         CompositeByteBuf requestContent;
+        boolean requestTooLarge;
         Http2Headers responseHeaders;
         CompositeByteBuf responseContent;
 
