@@ -132,6 +132,11 @@ service TracDataApi {
    * It is intended for working with small datasets and for use in environments where client
    * streaming is not available (particularly in gRPC-Web clients).
    *
+   * The request message is limited to 4 MiB, including the content. Through the REST API,
+   * where the content is base64 encoded in JSON, the request body is also limited to 8 MiB.
+   * A request over either limit is rejected with RESOURCE_EXHAUSTED (HTTP 413 in REST).
+   * Larger datasets can be sent with createDataset(), which streams the content.
+   *
    * This method returns the header of the newly created DATA object. Error conditions
    * include: Invalid request, unknown tenant, schema not found (if an external schema
    * ID is used), format not supported, data does not match schema, corrupt or invalid
@@ -241,6 +246,11 @@ service TracDataApi {
    * It is intended for working with small datasets and for use in environments where client
    * streaming is not available (particularly in gRPC-Web clients).
    *
+   * The request message is limited to 4 MiB, including the content. Through the REST API,
+   * where the content is base64 encoded in JSON, the request body is also limited to 8 MiB.
+   * A request over either limit is rejected with RESOURCE_EXHAUSTED (HTTP 413 in REST).
+   * Larger datasets can be sent with updateDataset(), which streams the content.
+   *
    * This method returns the header of the version of the DATA object. Error conditions
    * include: Invalid request, unknown tenant, schema not found (if an external schema
    * ID is used), schema version not compatible, format not supported, data does not match
@@ -345,8 +355,12 @@ service TracDataApi {
    * method in TracMetadataApi.
    *
    * This is a unary method. The request must contain all the relevant fields and the
-   * entire content of the file in a single message. Errors may occur if the file is
-   * too large to fit in a single message frame.
+   * entire content of the file in a single message.
+   *
+   * The request message is limited to 4 MiB, including the content. Through the REST API,
+   * where the content is base64 encoded in JSON, the request body is also limited to 8 MiB.
+   * A request over either limit is rejected with RESOURCE_EXHAUSTED (HTTP 413 in REST).
+   * Larger files can be sent with createFile(), which streams the content.
    *
    * Clients may specify the size of the file being created. When a size is supplied, TRAC
    * will check the size against the number of bytes stored. If the stored file size does not
@@ -419,8 +433,12 @@ service TracDataApi {
    * identical to the updateObject() method in TracMetadataApi.
    *
    * This is a unary call. The request must contain all the relevant fields and the
-   * entire content of the file in a single message. Errors may occur if the file is
-   * too large to fit in a single message frame.
+   * entire content of the file in a single message.
+   *
+   * The request message is limited to 4 MiB, including the content. Through the REST API,
+   * where the content is base64 encoded in JSON, the request body is also limited to 8 MiB.
+   * A request over either limit is rejected with RESOURCE_EXHAUSTED (HTTP 413 in REST).
+   * Larger files can be sent with updateFile(), which streams the content.
    *
    * Clients may specify the size of the file being updated. When a size is supplied, TRAC
    * will check the size against the number of bytes stored. If the stored file size does not

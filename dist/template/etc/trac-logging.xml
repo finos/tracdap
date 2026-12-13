@@ -77,6 +77,9 @@
             <AppenderRef ref="LOCAL_FILES"/>
             <!-- <AppenderRef ref="STDOUT"/> -->
         </Root>
+
+        <!-- HTTP/2 frame logs include request headers, which carry auth tokens -->
+        <Logger name="io.netty.handler.codec.http2.Http2FrameLogger" level="warn"/>
     </Loggers>
 
 </Configuration>
