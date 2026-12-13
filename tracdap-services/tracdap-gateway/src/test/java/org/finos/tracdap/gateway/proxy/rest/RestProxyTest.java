@@ -53,6 +53,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Random;
 
@@ -479,7 +480,34 @@ public class RestProxyTest {
         rejectedRequestKeepsConnection("POST", method, "application/json", bodyBytes, 413);
     }
 
-    // A request the gateway rejects gets one response, and the client connection carries on to the next request
+    @Test
+    void messageTooLargeKeepsConnection() throws Exception {
+
+        // Within the gateway's limit on the request body, over the service's limit on the gRPC message
+        // The service rejects the message while the gateway is still waiting to send most of it
+
+        var customData = new byte[5 * 1024 * 1024];
+        new Random(56).nextBytes(customData);
+
+        var method = "/trac-meta/api/v1/ACME_CORP/create-object";
+        var requestJson = "{\n" +
+                "    \"objectType\": \"CUSTOM\",\n" +
+                "    \"definition\": {\n" +
+                "        \"objectType\": \"CUSTOM\",\n" +
+                "        \"custom\": {\n" +
+                "            \"customSchemaType\": \"large_custom_object\",\n" +
+                "            \"customSchemaVersion\": 1,\n" +
+                "            \"customData\": \"" + Base64.getEncoder().encodeToString(customData) + "\"\n" +
+                "        }\n" +
+                "    }\n" +
+                "}";
+
+        var bodyBytes = requestJson.getBytes(StandardCharsets.UTF_8);
+
+        rejectedRequestKeepsConnection("POST", method, "application/json", bodyBytes, 413);
+    }
+
+    // A rejected request gets one response, and the client connection carries on to the next request
 
     private void rejectedRequestKeepsConnection(
             String httpMethod, String path, String contentType, byte[] body,

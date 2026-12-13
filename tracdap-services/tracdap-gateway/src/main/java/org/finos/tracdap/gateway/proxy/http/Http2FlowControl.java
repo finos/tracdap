@@ -274,7 +274,7 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
         }
 
         if (state.cancelled) {
-            promise.setFailure(new ENetworkHttp(HttpResponseStatus.BAD_GATEWAY.code(), "Data was not fully sent"));
+            promise.setSuccess();
             return;
         }
 
@@ -445,6 +445,8 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
 
         // The remote side has ended the stream, so outbound data still in the queue will never be read
         // The stream is reset and any data written to it later is discarded
+        // Discarded writes succeed, since the remote side has answered the stream
+        // A failed write tells the router nothing was sent, and the router then sends its own error response
 
         var state = streams.get(stream);
 
@@ -455,7 +457,7 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
             log.debug("conn = {}, target = {}, cancel outbound stream [{}], remote side has ended", connId, target, stream.id());
 
         state.cancelled = true;
-        discardQueue(state);
+        discardQueue(state, /* answered = */ true);
 
         ctx.write(new DefaultHttp2ResetFrame(Http2Error.CANCEL).stream(stream));
         ctx.flush();
@@ -657,11 +659,11 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
 
         if (!state.writeQueue.isEmpty()) {
             log.warn("conn = {}, target = {}, stream [{}] destroyed before all data had been sent", connId, target, stream.id());
-            discardQueue(state);
+            discardQueue(state, /* answered = */ false);
         }
     }
 
-    private void discardQueue(StreamState state) {
+    private void discardQueue(StreamState state, boolean answered) {
 
         var queueMsg = state.writeQueue.poll();
 
@@ -670,11 +672,16 @@ public class Http2FlowControl extends Http2ChannelDuplexHandler {
             var frame = queueMsg.getKey();
             var promise = queueMsg.getValue();
 
-            var message = "Data was not fully sent";
-            var error = new ENetworkHttp(HttpResponseStatus.BAD_GATEWAY.code(), message);
-
             ReferenceCountUtil.release(frame);
-            promise.setFailure(error);
+
+            if (answered) {
+                promise.setSuccess();
+            }
+            else {
+                var message = "Data was not fully sent";
+                var error = new ENetworkHttp(HttpResponseStatus.BAD_GATEWAY.code(), message);
+                promise.setFailure(error);
+            }
 
             queueMsg = state.writeQueue.poll();
         }
