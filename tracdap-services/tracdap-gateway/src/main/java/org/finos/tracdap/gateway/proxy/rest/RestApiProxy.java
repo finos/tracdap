@@ -249,7 +249,7 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
 
             if (method == null) {
                 sendErrorResponse(state.stream, ctx, HttpResponseStatus.NOT_FOUND, Status.Code.NOT_FOUND, "REST API METHOD NOT FOUND");
-                promise.setFailure(new ENetworkHttp(HttpResponseStatus.NOT_FOUND.code(), "REST API METHOD NOT FOUND"));
+                promise.setSuccess();
                 return;
             }
 
@@ -262,6 +262,7 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
             }
             catch (EInputValidation e) {
                 sendErrorResponse(state.stream, ctx, HttpResponseStatus.NOT_ACCEPTABLE, Status.Code.INVALID_ARGUMENT, e.getMessage());
+                promise.setSuccess();
                 return;
             }
 
@@ -304,7 +305,7 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
             var errorMessage = error.getLocalizedMessage();
 
             sendErrorResponse(state.stream, ctx, errorCode, Status.Code.INVALID_ARGUMENT, errorMessage);
-            promise.setFailure(new ENetworkHttp(errorCode.code(), errorMessage));
+            promise.setSuccess();
         }
         finally {
 
@@ -325,7 +326,7 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
         log.warn("Bad request in REST API: {}", errorMessage);
 
         sendErrorResponse(state.stream, ctx, errorCode, Status.Code.RESOURCE_EXHAUSTED, errorMessage);
-        promise.setFailure(new ENetworkHttp(errorCode.code(), errorMessage));
+        promise.setSuccess();
 
         state.responseContent.release();
         state.responseContent = null;
@@ -606,6 +607,9 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
 //                throw new EInputValidation("Unexpected HTTP header [" + HttpHeaderNames.ACCEPT + "]");
 //        }
     }
+
+    // An error response answers the request in the gateway, so its write succeeds
+    // A failed write tells the router nothing was sent, and the router then sends its own error response
 
     private void sendErrorResponse(
             Http2FrameStream stream, ChannelHandlerContext ctx,

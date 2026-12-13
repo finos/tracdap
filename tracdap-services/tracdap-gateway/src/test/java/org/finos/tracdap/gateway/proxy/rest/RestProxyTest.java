@@ -36,9 +36,14 @@ import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.DisabledIfEnvironmentVariable;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -47,6 +52,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 
@@ -385,9 +391,6 @@ public class RestProxyTest {
     }
 
     @Test
-    // Sending garbled requests is causing problems in CI
-    // TODO: Enable this test in CI
-    @DisabledIfEnvironmentVariable(named = "CI", matches = "true")
     void sendGarbledContent() throws Exception {
 
         var method = "/trac-meta/api/v1/ACME_CORP/create-object";
@@ -438,6 +441,122 @@ public class RestProxyTest {
         var error = parseErrorDetails(response);
         Assertions.assertEquals(Status.Code.INVALID_ARGUMENT.value(), error.getCode());
         Assertions.assertTrue(error.getMessage().contains("content-type"));
+    }
+
+    @Test
+    void unknownMethodKeepsConnection() throws Exception {
+
+        var method = "/trac-meta/api/v1/ACME_CORP/no-such-method";
+
+        rejectedRequestKeepsConnection("GET", method, null, new byte[0], 404);
+    }
+
+    @Test
+    void badJsonKeepsConnection() throws Exception {
+
+        var method = "/trac-meta/api/v1/ACME_CORP/create-object";
+        var bodyBytes = "{ \"objectType\": ".getBytes(StandardCharsets.UTF_8);
+
+        rejectedRequestKeepsConnection("POST", method, "application/json", bodyBytes, 400);
+    }
+
+    @Test
+    void wrongHeadersKeepsConnection() throws Exception {
+
+        var method = "/trac-meta/api/v1/ACME_CORP/create-object";
+        var bodyBytes = Files.readAllBytes(tracRepoDir.resolve("examples/rest_calls/create_flow.json"));
+
+        rejectedRequestKeepsConnection("POST", method, "application/xml", bodyBytes, 406);
+    }
+
+    @Test
+    void requestTooLargeKeepsConnection() throws Exception {
+
+        var method = "/trac-meta/api/v1/ACME_CORP/create-object";
+        var bodyBytes = new byte[9 * 1024 * 1024];
+        Arrays.fill(bodyBytes, (byte) ' ');
+
+        rejectedRequestKeepsConnection("POST", method, "application/json", bodyBytes, 413);
+    }
+
+    // A request the gateway rejects gets one response, and the client connection carries on to the next request
+
+    private void rejectedRequestKeepsConnection(
+            String httpMethod, String path, String contentType, byte[] body,
+            int expectedStatus) throws Exception {
+
+        try (var socket = new Socket("localhost", TEST_GW_PORT)) {
+
+            socket.setSoTimeout((int) TEST_TIMEOUT);
+
+            var out = socket.getOutputStream();
+            var in = new BufferedInputStream(socket.getInputStream());
+
+            sendRawRequest(out, httpMethod, path, contentType, body);
+            Assertions.assertEquals(expectedStatus, readRawResponseStatus(in));
+
+            sendRawRequest(out, "GET", "/trac-meta/api/v1/trac/platform-info", null, new byte[0]);
+            Assertions.assertEquals(200, readRawResponseStatus(in));
+        }
+    }
+
+    private void sendRawRequest(
+            OutputStream out, String httpMethod, String path,
+            String contentType, byte[] body) throws IOException {
+
+        var head = new StringBuilder()
+                .append(httpMethod).append(" ").append(path).append(" HTTP/1.1\r\n")
+                .append("host: localhost:").append(TEST_GW_PORT).append("\r\n")
+                .append("accept: application/json\r\n");
+
+        if (contentType != null)
+            head.append("content-type: ").append(contentType).append("\r\n");
+
+        if (!httpMethod.equals("GET"))
+            head.append("content-length: ").append(body.length).append("\r\n");
+
+        head.append("\r\n");
+
+        out.write(head.toString().getBytes(StandardCharsets.US_ASCII));
+        out.write(body);
+        out.flush();
+    }
+
+    private int readRawResponseStatus(InputStream in) throws IOException {
+
+        var statusLine = readRawLine(in);
+        Assertions.assertNotNull(statusLine, "Connection closed before a response was received");
+
+        var contentLength = 0;
+
+        for (var line = readRawLine(in); line != null && !line.isEmpty(); line = readRawLine(in)) {
+
+            var separator = line.indexOf(':');
+
+            if (separator > 0 && line.substring(0, separator).trim().equalsIgnoreCase("content-length"))
+                contentLength = Integer.parseInt(line.substring(separator + 1).trim());
+        }
+
+        var content = in.readNBytes(contentLength);
+        Assertions.assertEquals(contentLength, content.length);
+
+        return Integer.parseInt(statusLine.split(" ")[1]);
+    }
+
+    private String readRawLine(InputStream in) throws IOException {
+
+        var line = new ByteArrayOutputStream();
+        int nextByte;
+
+        while ((nextByte = in.read()) != -1 && nextByte != '\n') {
+            if (nextByte != '\r')
+                line.write(nextByte);
+        }
+
+        if (nextByte == -1 && line.size() == 0)
+            return null;
+
+        return line.toString(StandardCharsets.US_ASCII);
     }
 
     @Test
