@@ -20,6 +20,7 @@ package org.finos.tracdap.gateway.proxy.rest;
 import org.finos.tracdap.api.*;
 import org.finos.tracdap.common.async.Flows;
 import org.finos.tracdap.common.metadata.MetadataUtil;
+import org.finos.tracdap.common.metadata.UuidFactory;
 import org.finos.tracdap.gateway.TracPlatformGateway;
 import org.finos.tracdap.metadata.TagHeader;
 import org.finos.tracdap.svc.admin.TracAdminService;
@@ -33,6 +34,7 @@ import org.finos.tracdap.test.helpers.ResourceHelpers;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
 import com.google.protobuf.util.JsonFormat;
+import io.grpc.Status;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -398,6 +400,28 @@ public class RestDataApiTest {
     }
 
     @Test
+    void missingFileDownload() throws Exception {
+
+        var downloadUrl = String.format(
+                "/trac-data/api/v1/%s/FILE/%s/versions/1/README.md",
+                TEST_TENANT, UuidFactory.DEFAULT.allocate());
+
+        var downloadRequest = HttpRequest.newBuilder()
+                .GET()
+                .uri(new URI("http://localhost:" + TEST_GW_PORT + downloadUrl))
+                .version(HttpClient.Version.HTTP_1_1)
+                .timeout(Duration.ofMillis(TEST_TIMEOUT))
+                .build();
+
+        var downloadResponse = client.send(downloadRequest, HttpResponse.BodyHandlers.ofString());
+        Assertions.assertEquals(404, downloadResponse.statusCode());
+
+        var error = parseErrorDetails(downloadResponse);
+        Assertions.assertEquals(Status.Code.NOT_FOUND.value(), error.getCode());
+        Assertions.assertFalse(error.getMessage().isEmpty());
+    }
+
+    @Test
     void largeDataDownload() throws Exception {
 
         var dataClient = platform.dataClient();
@@ -743,6 +767,14 @@ public class RestDataApiTest {
 
         var createResponse = postJson("/trac-data/api/v1/ACME_CORP/create-small-file", smallFileRequest(createFileBytes));
         Assertions.assertEquals(413, createResponse.statusCode());
+
+        // gRPC refuses the message itself, so there are no TRAC error details, only the gRPC status and message
+        Assertions.assertTrue(createResponse.headers().firstValue("trac-error-details-bin").isEmpty());
+
+        var error = parseErrorDetails(createResponse);
+        Assertions.assertEquals(Status.Code.RESOURCE_EXHAUSTED.value(), error.getCode());
+        Assertions.assertFalse(error.getMessage().isEmpty());
+        Assertions.assertEquals(0, error.getItemsCount());
     }
 
     @Test
@@ -753,7 +785,10 @@ public class RestDataApiTest {
 
         var createResponse = postJson("/trac-data/api/v1/ACME_CORP/create-small-file", smallFileRequest(createFileBytes));
         Assertions.assertEquals(413, createResponse.statusCode());
-        Assertions.assertTrue(createResponse.body().contains("too large"));
+
+        var error = parseErrorDetails(createResponse);
+        Assertions.assertEquals(Status.Code.RESOURCE_EXHAUSTED.value(), error.getCode());
+        Assertions.assertEquals("Request is too large for the REST API (the limit is 8 MiB)", error.getMessage());
     }
 
     private String smallFileRequest(byte[] content) {
@@ -778,6 +813,14 @@ public class RestDataApiTest {
                 .build();
 
         return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private TracErrorDetails parseErrorDetails(HttpResponse<String> response) throws Exception {
+
+        var contentType = response.headers().firstValue("content-type");
+        Assertions.assertEquals("application/json; charset=UTF-8", contentType.orElse(null));
+
+        return parseJson(response.body(), TracErrorDetails.class);
     }
 
     @SuppressWarnings("unchecked")

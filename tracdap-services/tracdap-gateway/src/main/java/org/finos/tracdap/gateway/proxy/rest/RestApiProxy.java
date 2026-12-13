@@ -18,11 +18,14 @@
 package org.finos.tracdap.gateway.proxy.rest;
 
 import org.finos.tracdap.api.DownloadResponse;
+import org.finos.tracdap.api.TracErrorDetails;
 import org.finos.tracdap.common.exception.*;
 import org.finos.tracdap.common.util.LoggingHelpers;
 import org.finos.tracdap.gateway.proxy.grpc.GrpcUtils;
 import org.finos.tracdap.gateway.proxy.http.Http2FlowControl;
+import org.finos.tracdap.gateway.proxy.rest.translate.JsonResponseTranslator;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.Status;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
@@ -36,8 +39,10 @@ import io.netty.util.ReferenceCountUtil;
 import org.slf4j.Logger;
 
 import javax.annotation.Nonnull;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +70,10 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
     private static final int MAX_REQUEST_SIZE = 8 * 1024 * 1024;
 
     private static final int MAX_DATA_FRAME_SIZE = Http2FlowControl.HTTP2_DEFAULT_MAX_FRAME_SIZE;
+
+    private static final String ERROR_DETAILS_HEADER = "trac-error-details-bin";
+    private static final String INTERNAL_ERROR_MESSAGE = "Internal server error";
+    private static final JsonResponseTranslator ERROR_TRANSLATOR = new JsonResponseTranslator();
 
     private static final ThreadLocal<Logger> logMap = new ThreadLocal<>();
     private final Logger log = LoggingHelpers.threadLocalLogger(this, logMap);
@@ -239,8 +248,8 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
             var method = lookupMethod(restRequest);
 
             if (method == null) {
-                sendErrorResponse(state.stream, ctx, HttpResponseStatus.NOT_FOUND, "REST API METHOD NOT FOUND");
-                promise.setFailure(new ENetworkHttp(HttpResponseStatus.NOT_FOUND.code(), "REST API METHOD NOT FOUND"));
+                sendErrorResponse(state.stream, ctx, HttpResponseStatus.NOT_FOUND, Status.Code.NOT_FOUND, "REST API METHOD NOT FOUND");
+                promise.setSuccess();
                 return;
             }
 
@@ -252,7 +261,8 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
                 checkRequestHeaders(state);
             }
             catch (EInputValidation e) {
-                sendErrorResponse(state.stream, ctx, HttpResponseStatus.NOT_ACCEPTABLE, e.getMessage());
+                sendErrorResponse(state.stream, ctx, HttpResponseStatus.NOT_ACCEPTABLE, Status.Code.INVALID_ARGUMENT, e.getMessage());
+                promise.setSuccess();
                 return;
             }
 
@@ -294,8 +304,8 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
             var errorCode = HttpResponseStatus.BAD_REQUEST;
             var errorMessage = error.getLocalizedMessage();
 
-            sendErrorResponse(state.stream, ctx, errorCode, errorMessage);
-            promise.setFailure(new ENetworkHttp(errorCode.code(), errorMessage));
+            sendErrorResponse(state.stream, ctx, errorCode, Status.Code.INVALID_ARGUMENT, errorMessage);
+            promise.setSuccess();
         }
         finally {
 
@@ -315,8 +325,8 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
 
         log.warn("Bad request in REST API: {}", errorMessage);
 
-        sendErrorResponse(state.stream, ctx, errorCode, errorMessage);
-        promise.setFailure(new ENetworkHttp(errorCode.code(), errorMessage));
+        sendErrorResponse(state.stream, ctx, errorCode, Status.Code.RESOURCE_EXHAUSTED, errorMessage);
+        promise.setSuccess();
 
         state.responseContent.release();
         state.responseContent = null;
@@ -327,6 +337,14 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
         try {
 
             var grpcHeaders = state.responseHeaders;
+            var restHeaders = translateResponseHeaders(grpcHeaders, state, /* streaming = */ false);
+            var restStatus = HttpResponseStatus.parseLine(restHeaders.status());
+
+            if (restStatus.code() != HttpResponseStatus.OK.code()) {
+                dispatchErrorDetails(state.stream, ctx, restHeaders, buildErrorDetails(grpcHeaders, restStatus));
+                return;
+            }
+
             var grpcContentLength = grpcHeaders.getInt(HttpHeaderNames.CONTENT_LENGTH);
 
             if (grpcContentLength != null && state.responseContent.readableBytes() != grpcContentLength)
@@ -342,7 +360,6 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
                 restResponse = state.method.responseTranslator.translateResponse(grpcMessage);
             }
 
-            var restHeaders = translateResponseHeaders(grpcHeaders, state, /* streaming = */ false);
             restHeaders.add(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=UTF-8");
             restHeaders.add(HttpHeaderNames.CONTENT_LENGTH, Integer.toString(restResponse.readableBytes()));
 
@@ -356,14 +373,11 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
 
             log.warn("Bad request in REST API: " + error.getMessage(), error);
 
-            // Validation errors can occur in the request builder
-            // These are from extracting fields from the URL, or translating JSON -> protobuf
-            // In this case, send some helpful information back about what cause the failure
+            // A response that cannot be translated is an internal error, its description is masked
 
             var errorCode = HttpResponseStatus.INTERNAL_SERVER_ERROR;
-            var errorMessage = error.getLocalizedMessage();
 
-            sendErrorResponse(state.stream, ctx, errorCode, errorMessage);
+            sendErrorResponse(state.stream, ctx, errorCode, Status.Code.INTERNAL, INTERNAL_ERROR_MESSAGE);
         }
         finally {
 
@@ -432,8 +446,20 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
 
     private void dispatchStreamComplete(RestApiCallState state, ChannelHandlerContext ctx) {
 
-        if (!state.responseHeadersSent)
+        if (!state.responseHeadersSent) {
+
+            // A stream that fails before sending headers gets the same error reply as a unary call
+
+            var restHeaders = translateResponseHeaders(state.responseHeaders, state, true);
+            var restStatus = HttpResponseStatus.parseLine(restHeaders.status());
+
+            if (restStatus.code() != HttpResponseStatus.OK.code()) {
+                dispatchErrorDetails(state.stream, ctx, restHeaders, buildErrorDetails(state.responseHeaders, restStatus));
+                return;
+            }
+
             dispatchStreamHeaders(state, ctx, true);
+        }
 
         // It is possible the stream failed after sending an initial 200 OK HTTP HEADERS frame
         // In this case, fire an exception to try and cause an unclean shutdown of the channel
@@ -582,37 +608,100 @@ public class RestApiProxy extends Http2ChannelDuplexHandler {
 //        }
     }
 
+    // An error response answers the request in the gateway, so its write succeeds
+    // A failed write tells the router nothing was sent, and the router then sends its own error response
+
     private void sendErrorResponse(
             Http2FrameStream stream, ChannelHandlerContext ctx,
-            HttpResponseStatus errorStatus, String errorMessage) {
+            HttpResponseStatus errorStatus, Status.Code errorCode, String errorMessage) {
 
         var headers = new DefaultHttp2Headers();
         headers.status(errorStatus.toString());
 
-        if (errorMessage == null || errorMessage.isEmpty()) {
+        var details = TracErrorDetails.newBuilder()
+                .setCode(errorCode.value())
+                .setMessage(errorMessage != null ? errorMessage : errorStatus.reasonPhrase())
+                .build();
 
-            var headersFrame = new DefaultHttp2HeadersFrame(headers, true).stream(stream);
-            ctx.fireChannelRead(headersFrame);
-            ctx.fireChannelReadComplete();
+        dispatchErrorDetails(stream, ctx, headers, details);
+        ctx.fireChannelReadComplete();
+    }
+
+    // Every REST error reply has a JSON TracErrorDetails as its body, the same details gRPC clients get
+
+    private void dispatchErrorDetails(
+            Http2FrameStream stream, ChannelHandlerContext ctx,
+            Http2Headers restHeaders, TracErrorDetails details) {
+
+        var content = ERROR_TRANSLATOR.translate(details);
+
+        restHeaders.set(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=UTF-8");
+        restHeaders.setInt(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
+
+        var headersFrame = new DefaultHttp2HeadersFrame(restHeaders, false).stream(stream);
+        var dataFrame = new DefaultHttp2DataFrame(content, true).stream(stream);
+
+        ctx.fireChannelRead(headersFrame);
+        ctx.fireChannelRead(dataFrame);
+    }
+
+    private TracErrorDetails buildErrorDetails(Http2Headers grpcHeaders, HttpResponseStatus restStatus) {
+
+        var detailsHeader = grpcHeaders.get(ERROR_DETAILS_HEADER);
+
+        if (detailsHeader != null) {
+            try {
+                var detailsBytes = Base64.getDecoder().decode(detailsHeader.toString());
+                return TracErrorDetails.parseFrom(detailsBytes);
+            }
+            catch (IllegalArgumentException | InvalidProtocolBufferException e) {
+                log.warn("Error details in the [{}] header could not be decoded: {}", ERROR_DETAILS_HEADER, e.getMessage());
+            }
         }
-        else {
 
-            // Putting error message in response body for now
-            // It may be more appropriate in a header
+        // Errors raised by gRPC itself have a status and message, but no details
 
-            var content = ctx.alloc().buffer();
-            content.writeCharSequence(errorMessage, StandardCharsets.UTF_8);
+        var grpcStatus = grpcHeaders.getInt("grpc-status");
+        var grpcMessage = grpcHeaders.get("grpc-message");
 
-            headers.set(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=UTF-8");
-            headers.setInt(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
+        var errorCode = grpcStatus != null ? grpcStatus : Status.Code.UNKNOWN.value();
+        var errorMessage = grpcStatus != null && grpcMessage != null
+                ? decodeGrpcMessage(grpcMessage)
+                : restStatus.reasonPhrase();
 
-            var headersFrame = new DefaultHttp2HeadersFrame(headers, false).stream(stream);
-            var dataFrame = new DefaultHttp2DataFrame(content, true).stream(stream);
+        return TracErrorDetails.newBuilder()
+                .setCode(errorCode)
+                .setMessage(errorMessage)
+                .build();
+    }
 
-            ctx.fireChannelRead(headersFrame);
-            ctx.fireChannelRead(dataFrame);
-            ctx.fireChannelReadComplete();
+    // The grpc-message header is percent-encoded UTF-8
+
+    static String decodeGrpcMessage(CharSequence grpcMessage) {
+
+        var message = grpcMessage.toString();
+        var decoded = new ByteArrayOutputStream(message.length());
+
+        for (var i = 0; i < message.length(); i++) {
+
+            var ch = message.charAt(i);
+
+            if (ch == '%' && i + 2 < message.length()) {
+
+                var high = Character.digit(message.charAt(i + 1), 16);
+                var low = Character.digit(message.charAt(i + 2), 16);
+
+                if (high >= 0 && low >= 0) {
+                    decoded.write(high * 16 + low);
+                    i += 2;
+                    continue;
+                }
+            }
+
+            decoded.write(ch);
         }
+
+        return decoded.toString(StandardCharsets.UTF_8);
     }
 
     private static class RestApiCallState {
