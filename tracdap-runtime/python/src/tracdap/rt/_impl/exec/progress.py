@@ -31,7 +31,9 @@ import tracdap.rt._impl.exec.graph as _graph
 STEP_TYPE_ATTR = "trac_step_type"
 STEP_NAME_ATTR = "trac_step_name"
 STEP_EVENT_ATTR = "trac_step_event"
+STEP_PLAN_ATTR = "trac_step_plan"
 
+STEP_PLAN = "PLAN"
 STEP_START = "START"
 STEP_DONE = "DONE"
 STEP_FAILED = "FAILED"
@@ -66,6 +68,13 @@ def step_extra(node: _graph.Node, step_event: str) -> tp.Optional[tp.Dict[str, t
         return None
 
     return {STEP_TYPE_ATTR: step[0], STEP_NAME_ATTR: step[1], STEP_EVENT_ATTR: step_event}
+
+
+def plan_extra(nodes: tp.Iterable[_graph.Node]) -> tp.Dict[str, tp.Any]:
+
+    steps = list(filter(None, map(step_of, nodes)))
+
+    return {STEP_PLAN_ATTR: steps}
 
 
 # The log source rule, applied in the same order by the saved-log view in trac-ui
@@ -107,7 +116,8 @@ class ProgressHandler(logging.Handler):
     """
     Build the progress of a job from its log records
 
-    Every record is processed in constant time, under the lock that logging.Handler.handle() holds
+    Every record except a plan is processed in constant time, under the lock that logging.Handler.handle() holds
+    A plan lists every step in a graph, so it takes time in proportion to the steps
     Records are never written out here, the writer thread does that
     """
 
@@ -167,6 +177,13 @@ class ProgressHandler(logging.Handler):
 
         changed = False
 
+        step_plan = getattr(record, STEP_PLAN_ATTR, None)
+
+        if step_plan is not None:
+            for step in step_plan:
+                self._plan_step(step)
+            changed = True
+
         step_type = getattr(record, STEP_TYPE_ATTR, None)
         step_name = getattr(record, STEP_NAME_ATTR, None)
         step_event = getattr(record, STEP_EVENT_ATTR, None)
@@ -189,7 +206,22 @@ class ProgressHandler(logging.Handler):
             self._changed = True
             self._wake_up.set()
 
+    def _plan_step(self, step) -> bool:
+
+        # A planned step never moves back to pending
+        if step in self._steps:
+            return False
+
+        self._steps[step] = _meta.JobStepStatus(
+            stepType=step[0], stepName=step[1],
+            statusCode=_meta.JobStepStatusCode.STEP_PENDING)
+
+        return True
+
     def _process_step_event(self, step, step_event: str, record: logging.LogRecord) -> bool:
+
+        if step_event == STEP_PLAN:
+            return self._plan_step(step)
 
         step_status = self._steps.get(step)
         timestamp = _datetime_value(record.created)

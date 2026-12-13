@@ -22,7 +22,10 @@ import tracdap.rt.api as trac
 
 class WaitForRelease(trac.TracModel):
 
-    """Logs a line, then waits until the test creates the release file, so the test sees the job running"""
+    """
+    Logs a line, then waits until the test creates the release file, so the test sees the job running
+    Its optional output is never produced, so the job has a save step that waits for the model
+    """
 
     def define_parameters(self) -> tp.Dict[str, trac.ModelParameter]:
         return trac.define_parameters(
@@ -32,7 +35,9 @@ class WaitForRelease(trac.TracModel):
         return {}
 
     def define_outputs(self) -> tp.Dict[str, trac.ModelOutputSchema]:
-        return {}
+        return {"released_at": trac.define_output_table(
+            trac.F("released_at", trac.STRING, "When the model was released"),
+            label="Release time", optional=True)}
 
     def run_model(self, ctx: trac.TracContext):
 

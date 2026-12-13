@@ -185,6 +185,7 @@ enum JobStepStatusCode {
   STEP_SUCCEEDED = 2;
   STEP_FAILED = 3;
   STEP_SKIPPED = 4;     // not run, because a step it depends on failed
+  STEP_PENDING = 5;     // in the job's plan, not started yet
 }
 
 /**
@@ -202,7 +203,7 @@ enum JobLogSource {
  */
 message JobProgress {
 
-  /// Steps that have started or been skipped; a step that is still waiting to run has no entry
+  /// Every step in the job's plan, once the plan is ready; a step added while the job runs is listed once it is added
   repeated JobStepStatus steps = 1;
 
   /// Recent entries from the job log, oldest first
