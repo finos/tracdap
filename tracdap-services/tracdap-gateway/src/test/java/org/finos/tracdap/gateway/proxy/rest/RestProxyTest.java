@@ -29,6 +29,7 @@ import org.finos.tracdap.test.helpers.ResourceHelpers;
 
 import com.google.protobuf.Message;
 import com.google.protobuf.util.JsonFormat;
+import io.grpc.Status;
 
 import org.apache.logging.log4j.Level;
 
@@ -280,8 +281,9 @@ public class RestProxyTest {
     @Test
     void missingObject() throws Exception {
 
+        var objectId = UuidFactory.DEFAULT.allocate();
         var methodTemplate = "/trac-meta/api/v1/ACME_CORP/FLOW/%s/versions/1/tags/latest";
-        var method = String.format(methodTemplate, UuidFactory.DEFAULT.allocate());
+        var method = String.format(methodTemplate, objectId);
 
         var request = HttpRequest.newBuilder()
                 .GET()
@@ -296,6 +298,33 @@ public class RestProxyTest {
 
         // Expect 404 NOT FOUND
         Assertions.assertEquals(404, response.statusCode());
+
+        var error = parseErrorDetails(response);
+        Assertions.assertEquals(Status.Code.NOT_FOUND.value(), error.getCode());
+        Assertions.assertTrue(error.getMessage().contains(objectId.toString()));
+    }
+
+    @Test
+    void unknownMethod() throws Exception {
+
+        var method = "/trac-meta/api/v1/ACME_CORP/no-such-method";
+
+        var request = HttpRequest.newBuilder()
+                .GET()
+                .uri(new URI("http://localhost:" + TEST_GW_PORT + method))
+                .version(HttpClient.Version.HTTP_1_1)
+                .header("accept", "application/json")
+                .timeout(Duration.ofMillis(TEST_TIMEOUT))
+                .build();
+
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+        // Expect 404 NOT FOUND
+        Assertions.assertEquals(404, response.statusCode());
+
+        var error = parseErrorDetails(response);
+        Assertions.assertEquals(Status.Code.NOT_FOUND.value(), error.getCode());
+        Assertions.assertEquals("REST API METHOD NOT FOUND", error.getMessage());
     }
 
     @Test
@@ -320,6 +349,39 @@ public class RestProxyTest {
 
         // Expect 400 BAD REQUEST
         Assertions.assertEquals(400, response.statusCode());
+
+        var error = parseErrorDetails(response);
+        Assertions.assertEquals(Status.Code.INVALID_ARGUMENT.value(), error.getCode());
+        Assertions.assertFalse(error.getMessage().isEmpty());
+        Assertions.assertTrue(error.getItemsCount() > 0);
+        Assertions.assertTrue(error.getItemsList().stream().anyMatch(item ->
+                item.getFieldPath().contains("selector") && !item.getDetail().isEmpty()));
+    }
+
+    @Test
+    void sendBadJson() throws Exception {
+
+        var method = "/trac-meta/api/v1/ACME_CORP/create-object";
+
+        var bodyBytes = "{ \"objectType\": ".getBytes(StandardCharsets.UTF_8);
+
+        var request = HttpRequest.newBuilder()
+                .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
+                .uri(new URI("http://localhost:" + TEST_GW_PORT + method))
+                .version(HttpClient.Version.HTTP_1_1)
+                .header("content-type", "application/json")
+                .header("accept", "application/json")
+                .timeout(Duration.ofMillis(TEST_TIMEOUT))
+                .build();
+
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+        // Expect 400 BAD REQUEST
+        Assertions.assertEquals(400, response.statusCode());
+
+        var error = parseErrorDetails(response);
+        Assertions.assertEquals(Status.Code.INVALID_ARGUMENT.value(), error.getCode());
+        Assertions.assertFalse(error.getMessage().isEmpty());
     }
 
     @Test
@@ -372,6 +434,27 @@ public class RestProxyTest {
 
         // Expect 406 NOT ACCEPTABLE
         Assertions.assertEquals(406, response.statusCode());
+
+        var error = parseErrorDetails(response);
+        Assertions.assertEquals(Status.Code.INVALID_ARGUMENT.value(), error.getCode());
+        Assertions.assertTrue(error.getMessage().contains("content-type"));
+    }
+
+    @Test
+    void decodeGrpcMessage() {
+
+        Assertions.assertEquals("Plain message [x]", RestApiProxy.decodeGrpcMessage("Plain message [x]"));
+        Assertions.assertEquals("50% done", RestApiProxy.decodeGrpcMessage("50%25 done"));
+        Assertions.assertEquals("Café", RestApiProxy.decodeGrpcMessage("Caf%C3%A9"));
+        Assertions.assertEquals("Bad escape %zz", RestApiProxy.decodeGrpcMessage("Bad escape %zz"));
+    }
+
+    private TracErrorDetails parseErrorDetails(HttpResponse<String> response) throws Exception {
+
+        var contentType = response.headers().firstValue("content-type");
+        Assertions.assertEquals("application/json; charset=UTF-8", contentType.orElse(null));
+
+        return parseJson(response.body(), TracErrorDetails.class);
     }
 
     @SuppressWarnings("unchecked")
