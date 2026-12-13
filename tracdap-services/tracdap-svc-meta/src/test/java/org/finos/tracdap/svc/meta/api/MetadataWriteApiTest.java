@@ -172,6 +172,9 @@ abstract class MetadataWriteApiTest {
 
         var error = assertThrows(StatusRuntimeException.class, () -> publicApi.createObject(writeRequest));
         assertEquals(Status.Code.PERMISSION_DENIED, error.getStatus().getCode());
+        assertEquals(
+                String.format("Object type %s cannot be written via the TRAC public API", objectType),
+                error.getStatus().getDescription());
     }
 
     void createObject_ok(ObjectType objectType, Function<MetadataWriteRequest, TagHeader> saveApiCall) {
@@ -698,6 +701,9 @@ abstract class MetadataWriteApiTest {
 
         var error = assertThrows(StatusRuntimeException.class, () -> publicApi.updateObject(v2WriteRequest));
         assertEquals(Status.Code.PERMISSION_DENIED, error.getStatus().getCode());
+        assertEquals(
+                String.format("Object type %s cannot be written via the TRAC public API", objectType),
+                error.getStatus().getDescription());
     }
 
     // Object types not included in MetadataConstants.VERSIONED_OBJECT_TYPES
