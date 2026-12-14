@@ -283,7 +283,7 @@ class MetadataApiImpl {
     private void validateObjectType(ObjectType objectType) {
 
         if (apiTrustLevel == PUBLIC_API && !PUBLIC_WRITABLE_OBJECT_TYPES.contains(objectType)) {
-            var message = String.format("Object type %s cannot be created via the TRAC public API", objectType);
+            var message = String.format("Object type %s cannot be written via the TRAC public API", objectType);
             throw new EAuthorization(message);
         }
     }

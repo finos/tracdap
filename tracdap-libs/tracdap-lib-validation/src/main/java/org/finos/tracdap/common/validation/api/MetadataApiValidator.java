@@ -203,12 +203,12 @@ public class MetadataApiValidator {
 
     static ValidationContext preallocateId(MetadataWriteRequest msg, ValidationContext ctx) {
 
-        return preallocateId(msg, ctx, null);
+        return preallocateId(msg, ctx, INTERNAL_API, null);
     }
 
-    private static ValidationContext preallocateId(MetadataWriteRequest msg, ValidationContext ctx, String expectedTenant) {
+    private static ValidationContext preallocateId(MetadataWriteRequest msg, ValidationContext ctx, boolean apiTrust, String expectedTenant) {
 
-        ctx = createOrUpdate(ctx, false, INTERNAL_API, expectedTenant);
+        ctx = createOrUpdate(ctx, false, apiTrust, expectedTenant);
         ctx = ordinaryWrite(ctx);
 
         ctx = ctx.push(MWR_PRIOR_VERSION)
@@ -224,12 +224,12 @@ public class MetadataApiValidator {
 
     static ValidationContext createPreallocatedObject(MetadataWriteRequest msg, ValidationContext ctx) {
 
-        return createPreallocatedObject(msg, ctx, null);
+        return createPreallocatedObject(msg, ctx, INTERNAL_API, null);
     }
 
-    private static ValidationContext createPreallocatedObject(MetadataWriteRequest msg, ValidationContext ctx, String expectedTenantd) {
+    private static ValidationContext createPreallocatedObject(MetadataWriteRequest msg, ValidationContext ctx, boolean apiTrust, String expectedTenant) {
 
-        ctx = createOrUpdate(ctx, false, INTERNAL_API, expectedTenantd);
+        ctx = createOrUpdate(ctx, false, apiTrust, expectedTenant);
         ctx = ordinaryWrite(ctx);
 
         // Do not use the regular tag selector validator (ObjectIdValidator::tagSelector)
@@ -289,11 +289,11 @@ public class MetadataApiValidator {
                 .pop();
 
         ctx = ctx.pushRepeated(MWBR_PREALLOCATE_IDS)
-                .applyRepeated((m, c) -> preallocateId(m, c, msg.getTenant()), MetadataWriteRequest.class)
+                .applyRepeated((m, c) -> preallocateId(m, c, apiTrust, msg.getTenant()), MetadataWriteRequest.class)
                 .pop();
 
         ctx = ctx.pushRepeated(MWBR_CREATE_PREALLOCATED_OBJECTS)
-                .applyRepeated((m, c) -> createPreallocatedObject(m, c, msg.getTenant()), MetadataWriteRequest.class)
+                .applyRepeated((m, c) -> createPreallocatedObject(m, c, apiTrust, msg.getTenant()), MetadataWriteRequest.class)
                 .applyRepeated(uniquePriorObject(), MetadataWriteRequest.class)
                 .pop();
 

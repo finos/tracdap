@@ -172,6 +172,9 @@ abstract class MetadataWriteApiTest {
 
         var error = assertThrows(StatusRuntimeException.class, () -> publicApi.createObject(writeRequest));
         assertEquals(Status.Code.PERMISSION_DENIED, error.getStatus().getCode());
+        assertEquals(
+                String.format("Object type %s cannot be written via the TRAC public API", objectType),
+                error.getStatus().getDescription());
     }
 
     void createObject_ok(ObjectType objectType, Function<MetadataWriteRequest, TagHeader> saveApiCall) {
@@ -698,6 +701,9 @@ abstract class MetadataWriteApiTest {
 
         var error = assertThrows(StatusRuntimeException.class, () -> publicApi.updateObject(v2WriteRequest));
         assertEquals(Status.Code.PERMISSION_DENIED, error.getStatus().getCode());
+        assertEquals(
+                String.format("Object type %s cannot be written via the TRAC public API", objectType),
+                error.getStatus().getDescription());
     }
 
     // Object types not included in MetadataConstants.VERSIONED_OBJECT_TYPES
@@ -2510,6 +2516,44 @@ abstract class MetadataWriteApiTest {
             assertTrue(savedTag.containsAttrs(MetadataConstants.TRAC_UPDATE_USER_ID));
             assertTrue(savedTag.containsAttrs(MetadataConstants.TRAC_UPDATE_USER_NAME));
         }
+    }
+
+    @Test
+    void preallocateObjectBatch_reservedAttrs() {
+
+        var reservedAttr = TagUpdate.newBuilder()
+                .setAttrName("trac_anything_reserved")
+                .setValue(MetadataCodec.encodeValue(1.0))
+                .build();
+
+        var preallocateRequest = MetadataWriteBatchRequest.newBuilder()
+                .setTenant(TEST_TENANT)
+                .addPreallocateIds(MetadataWriteRequest.newBuilder()
+                        .setObjectType(ObjectType.CUSTOM)
+                        .addTagUpdates(reservedAttr))
+                .build();
+
+        var preallocateError = assertThrows(StatusRuntimeException.class, () -> publicApi.writeBatch(preallocateRequest));
+        assertEquals(Status.Code.INVALID_ARGUMENT, preallocateError.getStatus().getCode());
+
+        var preallocatedHeader = internalApi.writeBatch(preallocateRequest).getPreallocateIds(0);
+
+        var createRequest = MetadataWriteBatchRequest.newBuilder()
+                .setTenant(TEST_TENANT)
+                .addCreatePreallocatedObjects(MetadataWriteRequest.newBuilder()
+                        .setObjectType(ObjectType.CUSTOM)
+                        .setPriorVersion(selectorForTag(preallocatedHeader))
+                        .setDefinition(SampleMetadata.dummyDefinitionForType(ObjectType.CUSTOM))
+                        .addTagUpdates(reservedAttr))
+                .build();
+
+        // Setting reserved attributes is allowed through the internal API but not the public API,
+        // for preallocation items in a batch as for the other batch items
+
+        var createError = assertThrows(StatusRuntimeException.class, () -> publicApi.writeBatch(createRequest));
+        assertEquals(Status.Code.INVALID_ARGUMENT, createError.getStatus().getCode());
+
+        assertDoesNotThrow(() -> internalApi.writeBatch(createRequest));
     }
 
     @Test

@@ -386,6 +386,9 @@ public class ValidationContextImpl implements ValidationContext {
     @SuppressWarnings({"rawtypes", "unchecked"})
     public ValidationContext applyRegistered() {
 
+        if (done())
+            return this;
+
         var loc = location.peek();
         var msg = loc.msg();
 

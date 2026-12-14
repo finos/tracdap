@@ -501,6 +501,7 @@ class JobProcessor(_actors.Actor):
 
         self._resolver = _func.FunctionResolver(self._resources, self._log_provider)
         self._preallocated_ids: tp.Optional[tp.Dict[_meta.ObjectType, tp.List[_meta.TagHeader]]] = None
+        self._job_complete = False
 
     def on_start(self):
 
@@ -567,6 +568,13 @@ class JobProcessor(_actors.Actor):
     @_actors.Message
     def job_succeeded(self, job_result: _cfg.JobResult):
 
+        # Ignore duplicate messages, the job's result and log file are only built once
+        if self._job_complete:
+            self._log.warning(f"Ignoring [job_succeeded] message, job [{self.job_key}] has already completed")
+            return
+
+        self._job_complete = True
+
         # This will be the last message in the job log file
         self._log.info(f"Job succeeded [{self.job_key}]")
 
@@ -578,6 +586,13 @@ class JobProcessor(_actors.Actor):
 
     @_actors.Message
     def job_failed(self, error: Exception):
+
+        # Ignore duplicate messages, the job's result and log file are only built once
+        if self._job_complete:
+            self._log.warning(f"Ignoring [job_failed] message, job [{self.job_key}] has already completed")
+            return
+
+        self._job_complete = True
 
         # This will be the last message in the job log file
         self._log.error(f"Job failed [{self.job_key}]")
@@ -752,6 +767,7 @@ class GraphProcessor(_actors.Actor):
         self._log = log_provider.logger_for_object(self)
         self._graph_logger = GraphLogger(log_provider)
         self._node_logger = NodeLogger(log_provider)
+        self._status_reported = False
 
     def on_start(self):
 
@@ -1012,6 +1028,11 @@ class GraphProcessor(_actors.Actor):
 
     def check_job_status(self, do_submit=True):
 
+        # Several queued submit_viable_nodes messages can each find the graph complete
+        # The final status is reported once
+        if self._status_reported:
+            return
+
         # Do not check final status if there are pending nodes to be submitted
         if do_submit and any(self.graph.pending_nodes):
             self.actors().send(self.actors().id, "submit_viable_nodes")
@@ -1019,6 +1040,8 @@ class GraphProcessor(_actors.Actor):
 
         # If processing is complete, report the final status to the engine
         if not any(self.graph.active_nodes):
+
+            self._status_reported = True
 
             if any(self.graph.pending_nodes):
                 err_msg = "Processor has become deadlocked (cyclic dependency error)"

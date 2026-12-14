@@ -79,6 +79,9 @@ dependencies {
         // Do not pull in JUnit 4, use migration support from JUnit 5 instead
         exclude group: 'junit', module: 'junit'
     }
+
+    // Log capture, for tests that check what the gateway logs
+    testImplementation group: 'org.apache.logging.log4j', name: 'log4j-core', version: "$log4j_version"
 }
 
 // Add any plugin dependencies enabled at build time

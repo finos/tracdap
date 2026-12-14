@@ -25,6 +25,9 @@ option java_multiple_files = true;
 
 /**
  * Detailed error information, available if an API call fails for any reason
+ *
+ * gRPC clients receive this in the trac-error-details-bin trailer.
+ * REST clients receive it as the JSON body of the error response.
  */
 message TracErrorDetails {
 
