@@ -58,6 +58,14 @@ def _record(
     return record
 
 
+def _plan_record(*steps: tp.Tuple[meta.JobStepType, str]) -> logging.LogRecord:
+
+    record = _record("tracdap.rt._impl.exec.engine.GraphProcessor", "Begin processing graph")
+    setattr(record, progress.STEP_PLAN_ATTR, list(steps))
+
+    return record
+
+
 def _step_record(event: str, step=MODEL_STEP, thread: int = 1, level=None) -> logging.LogRecord:
 
     func_type = {meta.JobStepType.STEP_MODEL: "RunModel", meta.JobStepType.STEP_LOAD: "LoadData"}[step[0]]
@@ -144,6 +152,17 @@ class StepMappingTest(unittest.TestCase):
         self.assertIsNone(progress.step_of(graph.IdentityNode(node_id, node_id)))
         self.assertIsNone(progress.step_extra(graph.IdentityNode(node_id, node_id), progress.STEP_START))
 
+    def test_plan_lists_step_nodes_only(self):
+
+        namespace = graph.NodeNamespace("JOB-x")
+        load_id = graph.NodeId("accounts", namespace, object)
+        identity_id = graph.NodeId("x", namespace, object)
+        load_node = graph.LoadDataNode(load_id, step_name="accounts")
+
+        plan = progress.plan_extra([load_node, graph.IdentityNode(identity_id, load_id)])
+
+        self.assertEqual({progress.STEP_PLAN_ATTR: [LOAD_STEP]}, plan)
+
 
 class ProgressHandlerTest(unittest.TestCase):
 
@@ -191,6 +210,76 @@ class ProgressHandlerTest(unittest.TestCase):
                 self.handler = progress.ProgressHandler()
                 self._handle(_step_record(progress.STEP_START), *[_step_record(e, thread=3) for e in events])
                 self.assertEqual(meta.JobStepStatusCode.STEP_FAILED, self._steps()[MODEL_STEP].statusCode)
+
+    def test_plan_registers_pending_steps(self):
+
+        self._handle(_plan_record(LOAD_STEP, MODEL_STEP))
+
+        steps = self._steps()
+        self.assertEqual([LOAD_STEP, MODEL_STEP], list(steps))
+
+        for step in steps.values():
+            self.assertEqual(meta.JobStepStatusCode.STEP_PENDING, step.statusCode)
+            self.assertIsNone(step.startTime)
+            self.assertIsNone(step.endTime)
+
+    def test_plan_leaves_started_step_unchanged(self):
+
+        self._handle(_step_record(progress.STEP_START), _plan_record(LOAD_STEP, MODEL_STEP))
+
+        steps = self._steps()
+        self.assertEqual(meta.JobStepStatusCode.STEP_RUNNING, steps[MODEL_STEP].statusCode)
+        self.assertIsNotNone(steps[MODEL_STEP].startTime)
+        self.assertEqual(meta.JobStepStatusCode.STEP_PENDING, steps[LOAD_STEP].statusCode)
+
+    def test_plan_event_adds_pending_step(self):
+
+        save_step = (meta.JobStepType.STEP_SAVE, "generated")
+
+        self._handle(_record("tracdap.rt._impl.exec.engine.GraphProcessor", "ADD SaveData [x] / JOB-x",
+                             step=save_step, event=progress.STEP_PLAN))
+
+        step = self._steps()[save_step]
+        self.assertEqual(meta.JobStepStatusCode.STEP_PENDING, step.statusCode)
+        self.assertIsNone(step.startTime)
+
+    def test_plan_event_never_moves_a_step_back_to_pending(self):
+
+        self._handle(_step_record(progress.STEP_START), _step_record(progress.STEP_DONE))
+        self._handle(_record("tracdap.rt._impl.exec.engine.GraphProcessor", "ADD RunModel [x] / JOB-x",
+                             step=MODEL_STEP, event=progress.STEP_PLAN))
+
+        self.assertEqual(meta.JobStepStatusCode.STEP_SUCCEEDED, self._steps()[MODEL_STEP].statusCode)
+
+    def test_pending_step_moves_through_states(self):
+
+        for events, final_code in [
+                ([progress.STEP_START, progress.STEP_DONE], meta.JobStepStatusCode.STEP_SUCCEEDED),
+                ([progress.STEP_START, progress.STEP_FAILED], meta.JobStepStatusCode.STEP_FAILED),
+                ([progress.STEP_SKIP], meta.JobStepStatusCode.STEP_SKIPPED)]:
+
+            with self.subTest(events=events):
+
+                self.handler = progress.ProgressHandler()
+                self._handle(_plan_record(MODEL_STEP))
+
+                for event in events:
+                    self._handle(_step_record(event))
+                    if event == progress.STEP_START:
+                        self.assertEqual(meta.JobStepStatusCode.STEP_RUNNING, self._steps()[MODEL_STEP].statusCode)
+
+                self.assertEqual(final_code, self._steps()[MODEL_STEP].statusCode)
+
+    def test_plan_records_are_not_log_entries(self):
+
+        self._handle(_plan_record(MODEL_STEP))
+        self._handle(_record("tracdap.rt._impl.exec.engine.GraphProcessor", "ADD SaveData [x] / JOB-x",
+                             step=LOAD_STEP, event=progress.STEP_PLAN))
+
+        snapshot = self.handler.snapshot()
+        self.assertIsNotNone(snapshot)
+        self.assertEqual([], snapshot.logEntries)
+        self.assertEqual(0, snapshot.totalLogEntries)
 
     def test_step_not_started_has_no_entry(self):
 

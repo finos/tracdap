@@ -169,6 +169,21 @@ class JobProgressTestBase(job_logs.JobLogTestBase):
     def _step_codes(job_progress: meta.JobProgress) -> tp.Dict[tp.Tuple[meta.JobStepType, str], meta.JobStepStatusCode]:
         return {(step.stepType, step.stepName): step.statusCode for step in job_progress.steps}
 
+    @staticmethod
+    def _plan_indexes(recording: Recording) -> tp.List[int]:
+        return [i for i, r in enumerate(recording.records) if getattr(r, progress.STEP_PLAN_ATTR, None)]
+
+    def _assert_planned_then_ended(self, recording: Recording, job_progress: meta.JobProgress):
+
+        # The steps straight after the plan record are what the first snapshot lists
+        planned = recording.steps_after[self._plan_indexes(recording)[0]]
+        final = self._step_codes(job_progress)
+
+        self.assertTrue(planned)
+        self.assertEqual({step: meta.JobStepStatusCode.STEP_PENDING for step in planned}, planned)
+        self.assertEqual(set(planned), set(final))
+        self.assertNotIn(meta.JobStepStatusCode.STEP_PENDING, final.values())
+
     def _assert_started_and_ended(self, recording: Recording, steps, end_event=progress.STEP_DONE):
         for step_type, step_name in steps:
             self.assertIn((step_type, step_name, progress.STEP_START), recording.events())
@@ -370,6 +385,112 @@ class JobProgressStepsTest(JobProgressTestBase):
 
         step_codes = self._step_codes(self._read_job_progress(job_result.jobId))
         self.assertEqual(meta.JobStepStatusCode.STEP_FAILED, step_codes[(meta.JobStepType.STEP_MODEL, "")])
+
+
+class JobProgressPlanTest(JobProgressTestBase):
+
+    def test_run_model_plan(self):
+
+        job = self._sum_by_region_job()
+
+        with recording_handler() as recording:
+            job_result, job_error, job_progress = self._run_prepared(job)
+
+        self.assertIsNone(job_error)
+        self._assert_planned_then_ended(recording, job_progress)
+
+    def test_import_plan(self):
+
+        self.tmp_dir.joinpath("staging", "loans.csv").write_text("id,amount\n1,10.5\n")
+
+        with recording_handler() as recording:
+            job_result, job_error = self._run_job(self._capture_job(("loans", "loans.csv")))
+
+        self.assertIsNone(job_error)
+        self._assert_planned_then_ended(recording, self._read_job_progress(job_result.jobId))
+
+    def test_export_plan(self):
+
+        self.tmp_dir.joinpath("staging", "loans.csv").write_text("id,amount\n1,10.5\n")
+
+        capture_result, _ = self._run_job(self._capture_job(("loans", "loans.csv")))
+        data_id = next(oid for oid in capture_result.objectIds if oid.objectId == capture_result.result.outputs["loans"].objectId)
+        objects, mapping = self._result_objects(capture_result)
+
+        placement = meta.PlacementTarget(
+            dataId=util.selector_for(data_id),
+            location=meta.ExternalLocation("outbound", "loans.csv"))
+
+        job_def = meta.JobDefinition(
+            jobType=meta.JobType.EXPORT_DATA,
+            exportData=meta.ExportDataJob(placements={"loans": placement}))
+
+        with recording_handler() as recording:
+            job_result, job_error = self._run_job(job_def, objects, mapping)
+
+        self.assertIsNone(job_error)
+        self._assert_planned_then_ended(recording, self._read_job_progress(job_result.jobId))
+
+    def test_import_model_adds_pending_save(self):
+
+        model_id, model_obj = self._progress_model("GenerateAccounts", {}, meta.ModelType.DATA_IMPORT_MODEL)
+
+        job_def = meta.JobDefinition(
+            jobType=meta.JobType.IMPORT_DATA,
+            importData=meta.ImportDataJob(model=util.selector_for(model_id)))
+
+        with recording_handler() as recording:
+            job_result, job_error = self._run_job(job_def, {util.object_key(model_id): model_obj})
+
+        self.assertIsNone(job_error)
+
+        save_step = (meta.JobStepType.STEP_SAVE, "generated_accounts")
+        events = [(getattr(r, progress.STEP_TYPE_ATTR, None), getattr(r, progress.STEP_NAME_ATTR, None),
+                   getattr(r, progress.STEP_EVENT_ATTR, None)) for r in recording.records]
+
+        model_done = events.index((meta.JobStepType.STEP_MODEL, "", progress.STEP_DONE))
+        save_planned = events.index((*save_step, progress.STEP_PLAN))
+
+        self.assertNotIn(save_step, recording.steps_after[self._plan_indexes(recording)[0]])
+        self.assertLess(model_done, save_planned)
+        self.assertEqual(meta.JobStepStatusCode.STEP_PENDING, recording.steps_after[save_planned][save_step])
+
+        final = self._step_codes(self._read_job_progress(job_result.jobId))
+        self.assertEqual(meta.JobStepStatusCode.STEP_SUCCEEDED, final[save_step])
+
+    def test_child_jobs_planned_when_each_starts(self):
+
+        first_id, first_model = self._progress_model("LogThenWait", {"wait_seconds": meta.BasicType.FLOAT})
+        second_id, second_model = self._progress_model("LogManyLines", {
+            "line_count": meta.BasicType.INTEGER, "line_length": meta.BasicType.INTEGER})
+
+        def child_job(model_id, parameters):
+            return meta.JobDefinition(
+                jobType=meta.JobType.RUN_MODEL,
+                runModel=meta.RunModelJob(model=util.selector_for(model_id), parameters=parameters))
+
+        job_def = meta.JobDefinition(
+            jobType=meta.JobType.JOB_GROUP,
+            jobGroup=meta.JobGroup(
+                jobGroupType=meta.JobGroupType.SEQUENTIAL_JOB_GROUP,
+                sequential=meta.SequentialJobGroup(jobs=[
+                    child_job(first_id, {"wait_seconds": _float(0.0)}),
+                    child_job(second_id, {"line_count": _int(3), "line_length": _int(10)})])))
+
+        objects = {util.object_key(first_id): first_model, util.object_key(second_id): second_model}
+
+        with recording_handler() as recording:
+            job_result, job_error = self._run_job(job_def, objects)
+
+        self.assertIsNone(job_error)
+
+        model_step = (meta.JobStepType.STEP_MODEL, "")
+        child_plans = [i for i in self._plan_indexes(recording) if model_step in getattr(recording.records[i], progress.STEP_PLAN_ATTR)]
+        first_child_done = recording.messages().index(_PROGRESS_LOG_LINE.format("LogThenWait"))
+
+        self.assertEqual(2, len(child_plans))
+        self.assertLess(child_plans[0], first_child_done)
+        self.assertGreater(child_plans[1], first_child_done)
 
 
 class JobProgressEntriesTest(JobProgressTestBase):
@@ -819,7 +940,7 @@ class FlowScenarioProgressTest(flow_scenarios.FlowScenarioDevModeTest):
         model_line = lines[_SCENARIO_LOG_LINE.format("FilterAccounts")]
         self.assertEqual((meta.JobStepType.STEP_MODEL, "filter"), (model_line.stepType, model_line.stepName))
 
-    def test_queued_step_has_no_entry(self):
+    def test_queued_steps_are_pending(self):
 
         with recording_handler() as recording:
             self._run_progress_scenario("fan_out")
@@ -831,11 +952,36 @@ class FlowScenarioProgressTest(flow_scenarios.FlowScenarioDevModeTest):
 
         self.assertEqual(4, len(model_starts))
 
-        # Models run one at a time on the model pool, so when each starts the later ones have no entry
+        # Models run one at a time on the model pool, so when each starts the later ones are pending
         for index, (record, steps) in enumerate(model_starts):
             model_steps = {key: code for key, code in steps.items() if key[0] == meta.JobStepType.STEP_MODEL}
-            self.assertEqual(index + 1, len(model_steps))
-            self.assertEqual(index, sum(code == meta.JobStepStatusCode.STEP_SUCCEEDED for code in model_steps.values()))
+            codes = list(model_steps.values())
+            self.assertEqual(4, len(model_steps))
+            self.assertEqual(index, codes.count(meta.JobStepStatusCode.STEP_SUCCEEDED))
+            self.assertEqual(1, codes.count(meta.JobStepStatusCode.STEP_RUNNING))
+            self.assertEqual(3 - index, codes.count(meta.JobStepStatusCode.STEP_PENDING))
+
+    def test_optional_input_not_supplied_has_no_step(self):
+
+        # dynamic_optional supplies source but not the optional exclude_ids
+        job_result, job_progress, _ = self._run_progress_scenario("dynamic_optional")
+
+        self.assertEqual(meta.JobStatusCode.SUCCEEDED, job_result.result.statusCode)
+
+        load_steps = {s.stepName for s in job_progress.steps if s.stepType == meta.JobStepType.STEP_LOAD}
+        self.assertEqual({"source"}, load_steps)
+
+    def test_downstream_step_pending_then_skipped(self):
+
+        with recording_handler() as recording:
+            job_result, job_progress, _ = self._run_progress_scenario("branch_failure")
+
+        count_step = (meta.JobStepType.STEP_MODEL, "count")
+        count_codes = [steps[count_step] for steps in recording.steps_after if count_step in steps]
+
+        self.assertEqual(meta.JobStepStatusCode.STEP_PENDING, count_codes[0])
+        self.assertEqual(meta.JobStepStatusCode.STEP_SKIPPED, count_codes[-1])
+        self.assertNotIn(meta.JobStepStatusCode.STEP_RUNNING, count_codes)
 
     def _check_branch_failure(self, job_result: cfg.JobResult, job_progress: meta.JobProgress):
 

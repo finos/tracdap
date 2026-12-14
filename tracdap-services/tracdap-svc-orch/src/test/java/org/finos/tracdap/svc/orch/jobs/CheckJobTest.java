@@ -162,6 +162,14 @@ public class CheckJobTest {
             Assertions.assertEquals(JobStepStatusCode.STEP_RUNNING, modelStep.getStatusCode());
             Assertions.assertTrue(modelStep.hasStartTime());
 
+            var saveStep = running.getProgress().getStepsList().stream()
+                    .filter(step -> step.getStepType() == JobStepType.STEP_SAVE)
+                    .findFirst().orElseThrow();
+
+            Assertions.assertEquals("released_at", saveStep.getStepName());
+            Assertions.assertEquals(JobStepStatusCode.STEP_PENDING, saveStep.getStatusCode());
+            Assertions.assertFalse(saveStep.hasStartTime());
+
             var modelLine = running.getProgress().getLogEntriesList().stream()
                     .filter(entry -> entry.getMessage().equals("Waiting for release"))
                     .findFirst().orElseThrow();

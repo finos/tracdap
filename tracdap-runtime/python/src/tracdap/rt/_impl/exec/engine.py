@@ -771,7 +771,9 @@ class GraphProcessor(_actors.Actor):
 
     def on_start(self):
 
-        self._log.info("Begin processing graph")
+        self._log.info(
+            "Begin processing graph",
+            extra=_progress.plan_extra(node.node for node in self.graph.nodes.values()))
         self.actors().send(self.actors().id, "submit_viable_nodes")
 
     @_actors.Message
@@ -1255,7 +1257,9 @@ class GraphLogger:
         node_name = node.id.name
         namespace = node.id.namespace
 
-        self._log.info(f"ADD {self._func_type(node)} [{node_name}] / {namespace}")
+        self._log.info(
+            f"ADD {self._func_type(node)} [{node_name}] / {namespace}",
+            extra=_progress.step_extra(node, _progress.STEP_PLAN))
 
     def log_dependency_add(self, node_id: NodeId, dep_id: NodeId):
 

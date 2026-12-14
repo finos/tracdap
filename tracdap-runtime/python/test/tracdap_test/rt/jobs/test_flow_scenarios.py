@@ -243,7 +243,7 @@ class FlowScenarioDevModeTest(unittest.TestCase):
                 self._check_model_log_lines(tmp_dir, job_spec, job_result, expected)
 
                 if progress_enabled:
-                    self._check_model_steps(tmp_dir, job_spec, expected)
+                    self._check_model_steps(tmp_dir, scenario_dir, job_spec, expected)
 
     def test_type_only_not_inferred(self):
 
@@ -377,13 +377,19 @@ class FlowScenarioDevModeTest(unittest.TestCase):
         progress_path = tmp_dir.joinpath("data", self.RESULT_PROGRESS_PATH)
         return cfg_p.ConfigParser(meta.JobProgress).parse(json.loads(progress_path.read_text()))
 
-    def _check_model_steps(self, tmp_dir: pathlib.Path, job_spec: dict, expected: dict):
+    def _check_model_steps(self, tmp_dir: pathlib.Path, scenario_dir: pathlib.Path, job_spec: dict, expected: dict):
 
         model_steps = {
             step.stepName: step.statusCode for step in self._read_progress(tmp_dir).steps
             if step.stepType == meta.JobStepType.STEP_MODEL}
 
         ran = expected.get("ran", list(job_spec["models"].keys()))
+
+        # A job that fails while its graph is built has no plan
+        if ran:
+            flow_def = _read_yaml(scenario_dir.joinpath("flow.yaml"))
+            planned = {name for name, node in flow_def["nodes"].items() if node["nodeType"] == "MODEL_NODE"}
+            self.assertEqual(planned, set(model_steps.keys()), "Every model node in the flow is a model step")
         self.assertTrue(set(ran) <= set(model_steps.keys()), f"Model steps {sorted(model_steps)}, expected {sorted(ran)}")
 
         if expected["outcome"] == "SUCCEEDED":
