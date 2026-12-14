@@ -34,6 +34,7 @@ import tracdap.rt._impl.core.logging as log  # noqa
 import tracdap.rt._impl.core.plugins as plugins  # noqa
 import tracdap.rt._impl.core.storage as storage  # noqa
 import tracdap.rt._impl.core.util as util  # noqa
+import tracdap.rt._impl.exec.engine as engine  # noqa
 
 
 plugins.PluginManagerImpl.register_core_plugins()
@@ -65,6 +66,7 @@ class JobLogTestBase(unittest.TestCase):
 
     The job result and progress snapshot are read back from result storage, for both succeeded and failed jobs.
     Saving the job log can be made to fail with fail_log_save().
+    The graph processor's final status can be delivered twice with report_job_status_twice().
     Run-model jobs use the flow scenario models, loaded from a local repo through the shim as on the platform.
     """
 
@@ -199,6 +201,26 @@ class JobLogTestBase(unittest.TestCase):
             return write_byte_stream(file_storage, storage_path)
 
         return mock.patch.object(storage.CommonFileStorage, "write_byte_stream", failing_write)
+
+    @staticmethod
+    def report_job_status_twice() -> tp.ContextManager:
+
+        actors = engine.GraphProcessor.actors
+
+        class DuplicateStatus:
+
+            def __init__(self, context):
+                self._context = context
+
+            def __getattr__(self, name):
+                return getattr(self._context, name)
+
+            def send_parent(self, message: str, *args, **kwargs):
+                self._context.send_parent(message, *args, **kwargs)
+                if message in ("job_succeeded", "job_failed"):
+                    self._context.send_parent(message, *args, **kwargs)
+
+        return mock.patch.object(engine.GraphProcessor, "actors", lambda processor: DuplicateStatus(actors(processor)))
 
     def _capture_job(self, *captures: tp.Tuple[str, str]) -> meta.JobDefinition:
 
@@ -388,6 +410,36 @@ class JobLogTest(JobLogTestBase):
             {(oid.objectId, oid.objectVersion) for oid in job_result.objectIds})
 
         self.assertIn("Job failed", self._read_job_log(job_result))
+
+    def test_failure_reported_twice_uses_preallocated_ids(self):
+
+        accounts_id, objects, mapping = self._capture_accounts()
+        self.tmp_dir.joinpath("outbound", "accounts.csv").write_text("id,region,amount\n")
+
+        file_id = util.new_object_id(meta.ObjectType.FILE)
+        storage_id = util.new_object_id(meta.ObjectType.STORAGE)
+        preallocated_ids = [dc.replace(file_id, objectVersion=0), dc.replace(storage_id, objectVersion=0)]
+
+        placement = meta.PlacementTarget(dataId=accounts_id, location=meta.ExternalLocation("outbound", "accounts.csv"))
+        job_def = meta.JobDefinition(
+            jobType=meta.JobType.EXPORT_DATA,
+            exportData=meta.ExportDataJob(
+                placements={"accounts": placement},
+                placementConflict=meta.PlacementConflict.PLACEMENT_FAIL))
+
+        with self.report_job_status_twice():
+            job_result, job_error = self._run_job(job_def, objects, mapping, preallocated_ids)
+
+        self.assertIsNotNone(job_error)
+        self.assertEqual(meta.JobStatusCode.FAILED, job_result.result.statusCode)
+        self.assertIn("File already exists", job_result.result.statusMessage)
+
+        self.assertEqual(file_id.objectId, job_result.result.logFileId.objectId)
+        self.assertEqual(
+            {(file_id.objectId, 1), (storage_id.objectId, 1)},
+            {(oid.objectId, oid.objectVersion) for oid in job_result.objectIds})
+
+        self.assertEqual(1, self._read_job_log(job_result).count("Job failed"))
 
 
 if __name__ == "__main__":
