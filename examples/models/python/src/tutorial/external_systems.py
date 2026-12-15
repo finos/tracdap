@@ -17,6 +17,7 @@ import tracdap.rt.api as trac
 import pandas as pd
 import http.client as hc
 import json
+import os
 import datetime as dt
 
 
@@ -73,6 +74,10 @@ class GitHubProjectDetails(trac.TracModel):
     def get_repo_details(github_api: hc.HTTPSConnection, repo_owner, repo_name):
 
         headers = {"user-agent": "TRAC Modelling Examples", "accept": "application/json"}
+        github_token = os.environ.get("GITHUB_TOKEN")
+        if github_token:
+            headers["authorization"] = f"Bearer {github_token}"
+
         repo_url = f"/repos/{repo_owner}/{repo_name}"
         github_api.request("GET", repo_url, headers=headers)
 

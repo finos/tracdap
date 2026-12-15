@@ -51,6 +51,11 @@ jobs:
           # Turn on Gradle dependency caching
           cache: gradle
 
+      - name: Configure Gradle mirror
+        run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          cp .github/gradle/maven-central-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
+
       - name: Setup -Node.js
         uses: actions/setup-node@v4
         with:
@@ -151,6 +156,11 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           cache: gradle
 
+      - name: Configure Gradle mirror
+        run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          cp .github/gradle/maven-central-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
+
       - name: Build
         run: ./gradlew testClasses --parallel
 
@@ -189,6 +199,11 @@ jobs:
           # Turn on Gradle dependency caching
           cache: gradle
 
+      - name: Configure Gradle mirror
+        run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          cp .github/gradle/maven-central-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
+
       - name: Java - Build platform
         run: ./gradlew testClasses --parallel
 
@@ -210,6 +225,9 @@ jobs:
         run: python tracdap-runtime/python/build_runtime.py --target dist ext
 
       - name: Run end to end tests
+        env:
+          # Avoid GitHub's 60 req/hr unauthenticated shared-IP rate limit in external_systems tests
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./gradlew integration -DintegrationTags="int-e2e"
 
       # If the tests fail, make the output available for download
@@ -300,6 +318,12 @@ jobs:
           distribution: ${{ env.JAVA_DISTRIBUTION }}
           java-version: ${{ env.JAVA_VERSION }}
           cache: gradle
+
+      - name: Configure Gradle mirror
+        if: ${{ steps.gate.outputs.enabled == 'true' }}
+        run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          cp .github/gradle/maven-central-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
 
       - name: Java - Build platform
         if: ${{ steps.gate.outputs.enabled == 'true' }}

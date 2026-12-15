@@ -55,8 +55,24 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           cache: gradle
 
+      - name: Configure Gradle mirror
+        run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          cp .github/gradle/maven-central-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
+
       - name: License check
-        run: ./gradlew checkLicense
+        run: |
+          # Retry once if POM downloads return null licenses due to transient upstream throttling
+          if ! ./gradlew checkLicense; then
+            report="build/compliance/platform-licenses/dependencies-without-allowed-license.json"
+            if [ -f "${report}" ] && grep -q '"moduleLicense": null' "${report}"; then
+              echo "::warning::License check reported null moduleLicense (likely transient POM fetch failure); retrying in 20s..."
+              sleep 20
+              ./gradlew checkLicense
+            else
+              exit 1
+            fi
+          fi
 
       # Use a cache to save downloading the whole NVD on every build
       # Dependency check will automatically look for updates and download the delta
