@@ -214,6 +214,9 @@ public abstract class TenantStateManager<TState extends TenantState> {
             }
             catch (StatusRuntimeException e) {
 
+                if (e.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED && lastUnavailable != null)
+                    throw lastUnavailable;
+
                 if (e.getStatus().getCode() != Status.Code.UNAVAILABLE)
                     throw e;
 
