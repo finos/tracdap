@@ -527,7 +527,7 @@ public class RunFlowScenarioTest {
         var jobStatus = orchClient.checkJob(statusRequest);
 
         while (!COMPLETED_STATES.contains(jobStatus.getStatusCode())) {
-            LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(1));
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
             jobStatus = orchClient.checkJob(statusRequest);
         }
 

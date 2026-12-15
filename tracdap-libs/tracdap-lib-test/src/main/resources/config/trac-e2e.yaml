@@ -50,12 +50,15 @@ jobCache:
     h2.schema: public
     pool.size: 10
     pool.overflow: 50
+    startupDelay: 0
+    pollInterval: 1
 
 
 executor:
   protocol: LOCAL
   properties:
     venvPath: ${TRAC_EXEC_DIR}/venv
+    startupDelay: 0
     pollInterval: 1
     captureMaxSize: 1
 
