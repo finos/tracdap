@@ -290,7 +290,7 @@ public class CheckJobTest {
         var jobStatus = checkJob(TEST_TENANT, selector);
 
         while (!COMPLETED_STATES.contains(jobStatus.getStatusCode())) {
-            LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(1));
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
             jobStatus = checkJob(TEST_TENANT, selector);
         }
 

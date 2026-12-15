@@ -94,6 +94,9 @@ public class PlatformTest implements BeforeAllCallback, AfterAllCallback {
     private static final String VENV_ENV_VAR = "VIRTUAL_ENV";
     private static final String TRAC_RUNTIME_DIST_DIR = "build/python/dist";
 
+    private static final Object SHARED_EXECUTOR_LOCK = new Object();
+    private static Path sharedExecutorDir;
+
     private final Logger log = LoggerFactory.getLogger(getClass());
 
     private final String testConfig;
@@ -440,9 +443,17 @@ public class PlatformTest implements BeforeAllCallback, AfterAllCallback {
         resultsDir = workingDir.resolve(TRAC_RESULTS_DIR);
         Files.createDirectory(resultsDir);
 
-        executorDir = System.getenv().containsKey(TRAC_EXEC_DIR)
-                ? Paths.get(System.getenv(TRAC_EXEC_DIR))
-                : workingDir;
+        var envExecDir = System.getenv(TRAC_EXEC_DIR);
+
+        if (envExecDir != null && !envExecDir.isBlank()) {
+            executorDir = Paths.get(envExecDir);
+        }
+        else if (localExecutor) {
+            executorDir = getSharedExecutorDir();
+        }
+        else {
+            executorDir = workingDir;
+        }
 
         tracRepoDir = Paths.get(".").toAbsolutePath();
 
@@ -450,9 +461,33 @@ public class PlatformTest implements BeforeAllCallback, AfterAllCallback {
             tracRepoDir = tracRepoDir.getParent();
     }
 
+    private static Path getSharedExecutorDir() throws IOException {
+
+        synchronized (SHARED_EXECUTOR_LOCK) {
+
+            if (sharedExecutorDir == null) {
+
+                sharedExecutorDir = Files.createTempDirectory("trac_platform_test_exec_");
+
+                var dirToClean = sharedExecutorDir;
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> deleteDirectory(dirToClean)));
+            }
+
+            return sharedExecutorDir;
+        }
+    }
+
     void cleanupDirectories() {
 
-        try (var walk = Files.walk(workingDir)) {
+        deleteDirectory(workingDir);
+    }
+
+    private static void deleteDirectory(Path dir) {
+
+        if (dir == null || !Files.exists(dir))
+            return;
+
+        try (var walk = Files.walk(dir)) {
 
             walk.sorted(Comparator.reverseOrder())
                     .map(Path::toFile)
@@ -460,7 +495,8 @@ public class PlatformTest implements BeforeAllCallback, AfterAllCallback {
         }
         catch (IOException e) {
 
-            log.warn("Failed to clean up test files: " + e.getMessage(), e);
+            LoggerFactory.getLogger(PlatformTest.class)
+                    .warn("Failed to clean up test files: " + e.getMessage(), e);
         }
     }
 
@@ -643,64 +679,72 @@ public class PlatformTest implements BeforeAllCallback, AfterAllCallback {
 
         if (hasService(ConfigKeys.ORCHESTRATOR_SERVICE_KEY) && localExecutor) {
 
-            var venvDir = executorDir.resolve("venv").normalize();
+            synchronized (SHARED_EXECUTOR_LOCK) {
 
-            if (Files.exists(venvDir)) {
+                var venvDir = executorDir.resolve("venv").normalize();
 
-                log.info("Using existing venv: [{}]", venvDir);
-            }
-            else {
-                log.info("Creating a new venv: [{}]", venvDir);
+                if (Files.exists(venvDir)) {
 
-                var venvPath = workingDir.resolve("venv");
-                var venvPb = new ProcessBuilder();
-                venvPb.command("python3", "-m", "venv", venvPath.toString());
-
-                var venvP = venvPb.start();
-                var venvCompleted = venvP.waitFor(60, TimeUnit.SECONDS);
-
-                if (!venvCompleted || venvP.exitValue() != 0) {
-
-                    var status = venvCompleted ? "exit code = " + venvP.exitValue() : "timed out";
-                    throw new RuntimeException(String.format(
-                            "Failed to create the test venv (%s): %s", status, venvPb.command()));
+                    log.info("Using existing venv: [{}]", venvDir);
                 }
+                else {
+                    log.info("Creating a new venv: [{}]", venvDir);
 
-                log.info("Installing TRAC runtime for Python...");
+                    Files.createDirectories(venvDir.getParent());
 
-                // This assumes the runtime has already been built externally (requires full the Python build chain)
+                    var venvPb = new ProcessBuilder();
+                    venvPb.command("python3", "-m", "venv", venvDir.toString());
 
-                var pythonExe = venvPath
-                        .resolve(VENV_BIN_SUBDIR)
-                        .resolve(PYTHON_EXE)
-                        .toString();
+                    var venvP = venvPb.start();
+                    var venvCompleted = venvP.waitFor(60, TimeUnit.SECONDS);
 
-                var tracRtDistDir = tracRepoDir.resolve(TRAC_RUNTIME_DIST_DIR);
+                    if (!venvCompleted || venvP.exitValue() != 0) {
 
-                var corePackages = List.of(pythonExe, "-m", "pip", "install", "pandas", "polars", "pytz");
-                var pipInstall = new ArrayList<>(corePackages);
+                        deleteDirectory(venvDir);
+                        var status = venvCompleted ? "exit code = " + venvP.exitValue() : "timed out";
+                        throw new RuntimeException(String.format(
+                                "Failed to create the test venv (%s): %s", status, venvPb.command()));
+                    }
 
-                try (var tracRtWheels = Files.find(tracRtDistDir, 1, (file, attrs) -> file.toString().endsWith(".whl"))) {
-                    tracRtWheels.map(Path::toString).forEach(pipInstall::add);
-                }
+                    log.info("Installing TRAC runtime for Python...");
 
-                if (pipInstall.size() <= corePackages.size())
-                    throw new RuntimeException("Could not find TRAC runtime wheels");
+                    // This assumes the runtime has already been built externally (requires full the Python build chain)
 
-                // Include optional packages needed for end-to-end testing
-                var pipPB = new ProcessBuilder();
-                pipPB.command(pipInstall);
-                pipPB.environment().put(VENV_ENV_VAR, venvPath.toString());
+                    var pythonExe = venvDir
+                            .resolve(VENV_BIN_SUBDIR)
+                            .resolve(PYTHON_EXE)
+                            .toString();
 
-                var pipP = pipPB.start();
-                var pipCompleted = pipP.waitFor(2, TimeUnit.MINUTES);
+                    var tracRtDistDir = tracRepoDir.resolve(TRAC_RUNTIME_DIST_DIR);
 
-                if (!pipCompleted || pipP.exitValue() != 0) {
+                    var corePackages = List.of(pythonExe, "-m", "pip", "install", "pandas", "polars", "pytz");
+                    var pipInstall = new ArrayList<>(corePackages);
 
-                    var status = pipCompleted ? "exit code = " + pipP.exitValue() : "timed out";
-                    throw new RuntimeException(String.format(
-                            "Failed to set up the test venv, pip install did not succeed (%s): %s",
-                            status, String.join(" ", pipInstall)));
+                    try (var tracRtWheels = Files.find(tracRtDistDir, 1, (file, attrs) -> file.toString().endsWith(".whl"))) {
+                        tracRtWheels.map(Path::toString).forEach(pipInstall::add);
+                    }
+
+                    if (pipInstall.size() <= corePackages.size()) {
+                        deleteDirectory(venvDir);
+                        throw new RuntimeException("Could not find TRAC runtime wheels");
+                    }
+
+                    // Include optional packages needed for end-to-end testing
+                    var pipPB = new ProcessBuilder();
+                    pipPB.command(pipInstall);
+                    pipPB.environment().put(VENV_ENV_VAR, venvDir.toString());
+
+                    var pipP = pipPB.start();
+                    var pipCompleted = pipP.waitFor(2, TimeUnit.MINUTES);
+
+                    if (!pipCompleted || pipP.exitValue() != 0) {
+
+                        deleteDirectory(venvDir);
+                        var status = pipCompleted ? "exit code = " + pipP.exitValue() : "timed out";
+                        throw new RuntimeException(String.format(
+                                "Failed to set up the test venv, pip install did not succeed (%s): %s",
+                                status, String.join(" ", pipInstall)));
+                    }
                 }
             }
         }

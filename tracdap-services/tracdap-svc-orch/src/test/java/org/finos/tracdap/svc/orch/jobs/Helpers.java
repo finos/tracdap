@@ -86,7 +86,7 @@ public class Helpers {
 
         while (!COMPLETED_JOB_STATES.contains(jobStatus.getStatusCode())) {
 
-            LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(1));
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
 
             jobStatus = orchClient.checkJob(statusRequest);
             log.info("Job status: [{}] {}", jobStatus.getStatusCode(), jobStatus.getStatusMessage());

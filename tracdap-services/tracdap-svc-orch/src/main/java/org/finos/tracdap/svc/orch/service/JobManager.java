@@ -58,6 +58,7 @@ public class JobManager {
     public static final int EXECUTOR_POLL_ERROR_LIMIT = 20;
     public static final int JOB_REVISION_LIMIT = 100;
 
+    public static final String STARTUP_DELAY_CONFIG_KEY = "startupDelay";
     public static final String POLL_INTERVAL_CONFIG_KEY = "pollInterval";
     public static final String TICKET_DURATION_CONFI_KEY = "ticketDuration";
     public static final String MAX_JOBS_CONFIG_KEY = "maxJobs";
@@ -74,8 +75,10 @@ public class JobManager {
     private final IJobCache<JobState> cache;
     private final ScheduledExecutorService javaExecutor;
 
+    private final Duration cacheStartupDelay;
     private final Duration cachePollInterval;
     private final Duration cacheTicketDuration;
+    private final Duration executorStartupDelay;
     private final Duration executorPollInterval;
     private final Duration executorTicketDuration;
     private final int executorJobLimit;
@@ -94,8 +97,10 @@ public class JobManager {
         var cacheManager = registry.getSingleton(IJobCacheManager.class);
         this.cache = cacheManager.getCache(JOB_CACHE_NAME, JobState.class);
 
+        cacheStartupDelay = Duration.ofSeconds(readIntegerProperty(config.getJobCache(), STARTUP_DELAY_CONFIG_KEY, (int) STARTUP_DELAY.getSeconds()));
         cachePollInterval = Duration.ofSeconds(readIntegerProperty(config.getJobCache(), POLL_INTERVAL_CONFIG_KEY, DEFAULT_CACHE_POLL_INTERVAL));
         cacheTicketDuration = Duration.ofSeconds(readIntegerProperty(config.getJobCache(), TICKET_DURATION_CONFI_KEY, DEFAULT_CACHE_TICKET_DURATION));
+        executorStartupDelay = Duration.ofSeconds(readIntegerProperty(config.getExecutor(), STARTUP_DELAY_CONFIG_KEY, (int) STARTUP_DELAY.getSeconds()));
         executorPollInterval = Duration.ofSeconds(readIntegerProperty(config.getExecutor(), POLL_INTERVAL_CONFIG_KEY, DEFAULT_EXECUTOR_POLL_INTERVAL));
         executorTicketDuration = Duration.ofSeconds(readIntegerProperty(config.getExecutor(), TICKET_DURATION_CONFI_KEY, DEFAULT_EXECUTOR_TICKET_DURATION));
         executorJobLimit = readIntegerProperty(config.getExecutor(), MAX_JOBS_CONFIG_KEY, DEFAULT_EXECUTOR_JOB_LIMIT);
@@ -133,13 +138,13 @@ public class JobManager {
 
             cachePollingTask = javaExecutor.scheduleAtFixedRate(
                     this::pollCache,
-                    STARTUP_DELAY.getSeconds(),
+                    cacheStartupDelay.getSeconds(),
                     cachePollInterval.getSeconds(),
                     TimeUnit.SECONDS);
 
             executorPollingTask = javaExecutor.scheduleAtFixedRate(
                     this::pollExecutor,
-                    STARTUP_DELAY.getSeconds(),
+                    executorStartupDelay.getSeconds(),
                     executorPollInterval.getSeconds(),
                     TimeUnit.SECONDS);
 
