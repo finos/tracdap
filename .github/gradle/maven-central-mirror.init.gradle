@@ -1,0 +1,34 @@
+// CI-only Gradle init script that routes Maven Central lookups through Google's
+// public GCS mirror first, keeping the Gradle Plugin Portal and Maven Central as fallbacks.
+//
+// Why this exists:
+// - Shared GitHub Actions runner IPs frequently hit Sonatype/Fastly HTTP 429 rate limits
+//   on repo.maven.apache.org (both directly during dependency / license POM resolution
+//   and indirectly via plugins.gradle.org redirects).
+// - Placing the GCS mirror first in both pluginManagement and project repositories avoids
+//   those shared-IP 429s without altering local developer builds or losing Maven Central
+//   as a fallback for newly published artifacts.
+
+def googleMirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+beforeSettings { settings ->
+    settings.pluginManagement {
+        repositories {
+            maven {
+                name = "GoogleMavenCentralMirror"
+                url = uri(googleMirrorUrl)
+            }
+            gradlePluginPortal()
+            mavenCentral()
+        }
+    }
+}
+
+allprojects {
+    repositories {
+        maven {
+            name = "GoogleMavenCentralMirror"
+            url = uri(googleMirrorUrl)
+        }
+    }
+}

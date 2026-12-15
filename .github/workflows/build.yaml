@@ -51,6 +51,11 @@ jobs:
         # Turn on Gradle dependency caching
         cache: gradle
 
+    - name: Configure Gradle mirror
+      run: |
+        mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+        cp .github/gradle/maven-central-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
+
     - name: Build
       run: ./gradlew classes testClasses --parallel
 
