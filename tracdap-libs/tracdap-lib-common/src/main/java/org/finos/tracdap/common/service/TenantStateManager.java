@@ -174,6 +174,15 @@ public abstract class TenantStateManager<TState extends TenantState> {
         }
     }
 
+    /**
+     * Load the initial tenant list from the metadata service, retrying transient UNAVAILABLE errors
+     * with capped exponential backoff up to {@link #metadataCallTimeout}.
+     *
+     * <p>Services using TenantStateManager (such as data and orchestrator) are often started in
+     * parallel with the metadata service in container, VM, or Kubernetes deployments and may reach
+     * init() before metadata is accepting connections. Retrying only UNAVAILABLE avoids startup
+     * races without masking auth or configuration errors.</p>
+     */
     private ListTenantsResponse listTenantsWithRetry() {
 
         var deadlineNanos = System.nanoTime() + metadataCallTimeout.toNanos();
