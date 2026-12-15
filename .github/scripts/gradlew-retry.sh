@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
-# Wrapper around ./gradlew that retries when Maven Central or the Gradle Plugin
-# Portal returns HTTP 429 (Too Many Requests) during cold dependency resolution.
-# Non-429 failures (e.g. compilation or test failures) exit immediately.
+# Wrapper around ./gradlew for CI integration workflows that retries on HTTP 429.
+#
+# Why this exists:
+# - integration-cloud.yaml and integration-sql.yaml launch 11 Java container jobs
+#   concurrently. While gradle/actions/setup-gradle caches dependencies on normal
+#   runs, cold-cache runs (after a dependency/plugin version bump or GitHub cache
+#   eviction) still send a burst of parallel requests from shared runner IPs that
+#   can trigger Maven Central / Gradle Plugin Portal HTTP 429 (Too Many Requests).
+# - Gradle 8.x does not retry HTTP 429 responses automatically, so without this
+#   wrapper a transient 429 fails the job during configuration before tests run.
+# - Retries use jittered exponential backoff and trigger ONLY on "status code 429";
+#   compilation, test, and configuration failures exit immediately.
 
 set -euo pipefail
 
