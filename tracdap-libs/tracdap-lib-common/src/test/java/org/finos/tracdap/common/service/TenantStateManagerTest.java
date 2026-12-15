@@ -31,6 +31,8 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -106,6 +108,58 @@ class TenantStateManagerTest {
         Assertions.assertEquals(ReceivedCode.OK, status.getCode());
         Assertions.assertNotNull(manager.getTenant("BROKEN"));
         Assertions.assertTrue(manager.discoveredLive("BROKEN"));
+    }
+
+    @Test
+    void startup_retriesWhenMetadataUnavailable() {
+
+        metadataApi.tenants.add("GOOD");
+        metadataApi.failListTenantsRemaining.set(3);
+        metadataApi.failListTenantsStatus = Status.UNAVAILABLE.withDescription("metadata starting");
+
+        var manager = new TestManager(null);
+        manager.setStartupRetryBackoff(Duration.ofMillis(20), Duration.ofMillis(80));
+
+        var startNanos = System.nanoTime();
+        manager.init();
+        var elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+        Assertions.assertEquals(4, metadataApi.listTenantsCalls.get());
+        Assertions.assertNotNull(manager.getTenant("GOOD"));
+        // Progressive backoff sleeps 20 + 40 + 80 = 140ms before the 4th attempt succeeds
+        Assertions.assertTrue(elapsedMillis >= 120, "Expected progressive backoff delay, elapsed=" + elapsedMillis + "ms");
+    }
+
+    @Test
+    void startup_doesNotRetryNonTransientError() {
+
+        metadataApi.failListTenantsRemaining.set(5);
+        metadataApi.failListTenantsStatus = Status.PERMISSION_DENIED.withDescription("forbidden");
+
+        var manager = new TestManager(null);
+        manager.setStartupRetryBackoff(Duration.ofMillis(20), Duration.ofMillis(80));
+
+        var ex = Assertions.assertThrows(StatusRuntimeException.class, manager::init);
+
+        Assertions.assertEquals(Status.Code.PERMISSION_DENIED, ex.getStatus().getCode());
+        Assertions.assertEquals(1, metadataApi.listTenantsCalls.get());
+    }
+
+    @Test
+    void startup_givesUpAfterTimeoutWhenMetadataStaysUnavailable() {
+
+        metadataApi.failListTenantsRemaining.set(100);
+        metadataApi.failListTenantsStatus = Status.UNAVAILABLE.withDescription("still down");
+
+        var manager = new TestManager(null);
+        manager.setStartupRetryTimeout(Duration.ofMillis(250));
+        manager.setStartupRetryBackoff(Duration.ofMillis(20), Duration.ofMillis(40));
+
+        var ex = Assertions.assertThrows(StatusRuntimeException.class, manager::init);
+
+        Assertions.assertEquals(Status.Code.UNAVAILABLE, ex.getStatus().getCode());
+        Assertions.assertTrue(metadataApi.listTenantsCalls.get() >= 3,
+                "Expected multiple retry attempts before timeout, got " + metadataApi.listTenantsCalls.get());
     }
 
     @Test
@@ -334,12 +388,19 @@ class TenantStateManagerTest {
 
         final Set<String> tenants = ConcurrentHashMap.newKeySet();
         final AtomicInteger listTenantsCalls = new AtomicInteger();
+        final AtomicInteger failListTenantsRemaining = new AtomicInteger();
+        volatile Status failListTenantsStatus = Status.UNAVAILABLE;
         volatile CountDownLatch listTenantsGate;
 
         @Override
         public void listTenants(ListTenantsRequest request, StreamObserver<ListTenantsResponse> response) {
 
             listTenantsCalls.incrementAndGet();
+
+            if (failListTenantsRemaining.getAndDecrement() > 0) {
+                response.onError(failListTenantsStatus.asRuntimeException());
+                return;
+            }
 
             try {
                 var gate = listTenantsGate;

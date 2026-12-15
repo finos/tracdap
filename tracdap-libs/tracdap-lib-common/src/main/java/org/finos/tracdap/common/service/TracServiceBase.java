@@ -55,7 +55,7 @@ import java.util.TimerTask;
  */
 public abstract class TracServiceBase {
 
-    private static final Duration DEFAULT_STARTUP_TIMEOUT = Duration.of(30, ChronoUnit.SECONDS);
+    private static final Duration DEFAULT_STARTUP_TIMEOUT = Duration.of(70, ChronoUnit.SECONDS);
     private static final Duration DEFAULT_SHUTDOWN_TIMEOUT = Duration.of(30, ChronoUnit.SECONDS);
 
 
@@ -78,7 +78,7 @@ public abstract class TracServiceBase {
      * can instead rely on the base class to interrupt the startup thread if the timeout expires.
      * To change the startup timeout, use setStartupTimeout() before the startup sequence begins,
      * i.e. in the constructor (it is not possible to change the timeout once doStartup has been called).
-     * The default startup timeout is 30 seconds.</p>
+     * The default startup timeout is 70 seconds.</p>
      *
      * <p>Services should ensure there is at least one service thread (i.e. non-daemon thread)
      * created by the startup process as the main thread will terminate once the startup
