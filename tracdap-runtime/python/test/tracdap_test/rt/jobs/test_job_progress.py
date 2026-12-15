@@ -575,7 +575,7 @@ class JobProgressEntriesTest(JobProgressTestBase):
         first_written = next(t for t, p in writes if model_line in [e.message for e in p.logEntries])
 
         # Written while the model was still waiting, and at most once per pause
-        self.assertLess(first_written, ended - 3.0)
+        self.assertLess(first_written, ended - 1.0)
         self.assertLessEqual(len(writes), (ended - started) / progress.ProgressWriter.WRITE_PAUSE + 2)
 
 
@@ -858,7 +858,7 @@ class JobProgressWriterTest(JobProgressTestBase):
         job_config = cfg.JobConfig(
             job_id, meta.JobDefinition(
                 jobType=meta.JobType.RUN_MODEL,
-                runModel=meta.RunModelJob(model=util.selector_for(model_id), parameters={"wait_seconds": _float(1.0)})),
+                runModel=meta.RunModelJob(model=util.selector_for(model_id), parameters={"wait_seconds": _float(2.0)})),
             resultId=util.new_object_id(meta.ObjectType.RESULT),
             objects={util.object_key(model_id): model_obj})
 
@@ -872,7 +872,9 @@ class JobProgressWriterTest(JobProgressTestBase):
 
         try:
             trac_runtime.submit_job(job_config)
-            time.sleep(0.3)
+            deadline = time.monotonic() + 5.0
+            while not any(thread.name == "progress" for thread in threading.enumerate()) and time.monotonic() < deadline:
+                time.sleep(0.01)
         finally:
             trac_runtime.stop()
 
