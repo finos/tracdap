@@ -18,6 +18,8 @@
 package org.finos.tracdap.common.service;
 
 import io.grpc.Context;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.finos.tracdap.api.*;
 import org.finos.tracdap.api.internal.*;
 import org.finos.tracdap.common.config.ConfigKeys;
@@ -46,6 +48,8 @@ import java.util.stream.Collectors;
 public abstract class TenantStateManager<TState extends TenantState> {
 
     private static final Duration METADATA_CALL_TIMEOUT = Duration.ofSeconds(30);
+    private static final Duration STARTUP_INITIAL_RETRY_DELAY = Duration.ofMillis(250);
+    private static final Duration STARTUP_MAX_RETRY_DELAY = Duration.ofSeconds(5);
 
     private final Logger log = LoggerFactory.getLogger(getClass());
 
@@ -59,6 +63,8 @@ public abstract class TenantStateManager<TState extends TenantState> {
     private final GrpcConcern commonConcerns;
     private final Executor discoveryExecutor;
     private Duration metadataCallTimeout = METADATA_CALL_TIMEOUT;
+    private Duration startupInitialRetryDelay = STARTUP_INITIAL_RETRY_DELAY;
+    private Duration startupMaxRetryDelay = STARTUP_MAX_RETRY_DELAY;
 
     protected abstract TState initTenant(String tenantCode, TenantConfig initialConfig, boolean discoveredLive);
 
@@ -94,6 +100,11 @@ public abstract class TenantStateManager<TState extends TenantState> {
         this.metadataCallTimeout = timeout;
     }
 
+    void setStartupRetryBackoff(Duration initialDelay, Duration maxDelay) {
+        this.startupInitialRetryDelay = initialDelay;
+        this.startupMaxRetryDelay = maxDelay;
+    }
+
     public TState getTenant(String tenantCode) {
 
         var liveTenant = liveTenantMap.get(tenantCode);
@@ -125,10 +136,7 @@ public abstract class TenantStateManager<TState extends TenantState> {
 
         log.info("Looking for active tenants...");
 
-        var clientState = commonConcerns.prepareClientCall(Context.ROOT);
-        var client = clientState.configureClient(metaClient);
-
-        var liveTenantList = client.listTenants(ListTenantsRequest.getDefaultInstance());
+        var liveTenantList = listTenantsWithRetry();
 
         for (var tenantInfo : liveTenantList.getTenantsList()) {
 
@@ -163,6 +171,52 @@ public abstract class TenantStateManager<TState extends TenantState> {
 
         if (!inactiveTenants.isEmpty()) {
             log.warn("Some tenants are configured but not activated: [{}]", String.join(",", inactiveTenants));
+        }
+    }
+
+    private ListTenantsResponse listTenantsWithRetry() {
+
+        var deadlineNanos = System.nanoTime() + metadataCallTimeout.toNanos();
+        var delayMillis = startupInitialRetryDelay.toMillis();
+        var maxDelayMillis = startupMaxRetryDelay.toMillis();
+        var attempt = 1;
+
+        while (true) {
+
+            var remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            var callTimeoutMillis = Math.max(remainingMillis, 1L);
+
+            var clientState = commonConcerns.prepareClientCall(Context.ROOT);
+            var client = clientState.configureClient(metaClient)
+                    .withDeadlineAfter(callTimeoutMillis, TimeUnit.MILLISECONDS);
+
+            try {
+                return client.listTenants(ListTenantsRequest.getDefaultInstance());
+            }
+            catch (StatusRuntimeException e) {
+
+                if (e.getStatus().getCode() != Status.Code.UNAVAILABLE)
+                    throw e;
+
+                var remainingAfterCall = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+                if (remainingAfterCall <= 0)
+                    throw e;
+
+                var sleepMillis = Math.min(delayMillis, remainingAfterCall);
+                log.warn("Metadata service unavailable on startup (attempt {}), retrying in {} ms: {}",
+                        attempt, sleepMillis, e.getStatus().getDescription());
+
+                try {
+                    Thread.sleep(sleepMillis);
+                }
+                catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+
+                delayMillis = Math.min(delayMillis * 2, maxDelayMillis);
+                attempt++;
+            }
         }
     }
 
