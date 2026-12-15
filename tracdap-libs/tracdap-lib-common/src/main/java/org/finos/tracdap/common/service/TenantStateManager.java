@@ -48,6 +48,7 @@ import java.util.stream.Collectors;
 public abstract class TenantStateManager<TState extends TenantState> {
 
     private static final Duration METADATA_CALL_TIMEOUT = Duration.ofSeconds(30);
+    private static final Duration STARTUP_RETRY_TIMEOUT = Duration.ofSeconds(60);
     private static final Duration STARTUP_INITIAL_RETRY_DELAY = Duration.ofMillis(250);
     private static final Duration STARTUP_MAX_RETRY_DELAY = Duration.ofSeconds(5);
 
@@ -63,6 +64,7 @@ public abstract class TenantStateManager<TState extends TenantState> {
     private final GrpcConcern commonConcerns;
     private final Executor discoveryExecutor;
     private Duration metadataCallTimeout = METADATA_CALL_TIMEOUT;
+    private Duration startupRetryTimeout = STARTUP_RETRY_TIMEOUT;
     private Duration startupInitialRetryDelay = STARTUP_INITIAL_RETRY_DELAY;
     private Duration startupMaxRetryDelay = STARTUP_MAX_RETRY_DELAY;
 
@@ -98,6 +100,10 @@ public abstract class TenantStateManager<TState extends TenantState> {
 
     void setMetadataCallTimeout(Duration timeout) {
         this.metadataCallTimeout = timeout;
+    }
+
+    void setStartupRetryTimeout(Duration timeout) {
+        this.startupRetryTimeout = timeout;
     }
 
     void setStartupRetryBackoff(Duration initialDelay, Duration maxDelay) {
@@ -176,7 +182,7 @@ public abstract class TenantStateManager<TState extends TenantState> {
 
     /**
      * Load the initial tenant list from the metadata service, retrying transient UNAVAILABLE errors
-     * with capped exponential backoff up to {@link #metadataCallTimeout}.
+     * with capped exponential backoff up to {@link #startupRetryTimeout}.
      *
      * <p>Services using TenantStateManager (such as data and orchestrator) are often started in
      * parallel with the metadata service in container, VM, or Kubernetes deployments and may reach
@@ -185,15 +191,19 @@ public abstract class TenantStateManager<TState extends TenantState> {
      */
     private ListTenantsResponse listTenantsWithRetry() {
 
-        var deadlineNanos = System.nanoTime() + metadataCallTimeout.toNanos();
+        var deadlineNanos = System.nanoTime() + startupRetryTimeout.toNanos();
         var delayMillis = startupInitialRetryDelay.toMillis();
         var maxDelayMillis = startupMaxRetryDelay.toMillis();
         var attempt = 1;
+        StatusRuntimeException lastUnavailable = null;
 
         while (true) {
 
             var remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-            var callTimeoutMillis = Math.max(remainingMillis, 1L);
+            if (remainingMillis <= 0 && lastUnavailable != null)
+                throw lastUnavailable;
+
+            var callTimeoutMillis = Math.max(Math.min(remainingMillis, metadataCallTimeout.toMillis()), 1L);
 
             var clientState = commonConcerns.prepareClientCall(Context.ROOT);
             var client = clientState.configureClient(metaClient)
@@ -207,16 +217,17 @@ public abstract class TenantStateManager<TState extends TenantState> {
                 if (e.getStatus().getCode() != Status.Code.UNAVAILABLE)
                     throw e;
 
+                lastUnavailable = e;
+
                 var remainingAfterCall = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-                if (remainingAfterCall <= 0)
+                if (remainingAfterCall <= delayMillis)
                     throw e;
 
-                var sleepMillis = Math.min(delayMillis, remainingAfterCall);
                 log.warn("Metadata service unavailable on startup (attempt {}), retrying in {} ms: {}",
-                        attempt, sleepMillis, e.getStatus().getDescription());
+                        attempt, delayMillis, e.getStatus().getDescription());
 
                 try {
-                    Thread.sleep(sleepMillis);
+                    Thread.sleep(delayMillis);
                 }
                 catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();

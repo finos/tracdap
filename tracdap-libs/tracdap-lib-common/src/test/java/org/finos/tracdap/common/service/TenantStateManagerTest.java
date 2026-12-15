@@ -152,7 +152,7 @@ class TenantStateManagerTest {
         metadataApi.failListTenantsStatus = Status.UNAVAILABLE.withDescription("still down");
 
         var manager = new TestManager(null);
-        manager.setMetadataCallTimeout(Duration.ofMillis(150));
+        manager.setStartupRetryTimeout(Duration.ofMillis(150));
         manager.setStartupRetryBackoff(Duration.ofMillis(20), Duration.ofMillis(40));
 
         var ex = Assertions.assertThrows(StatusRuntimeException.class, manager::init);
