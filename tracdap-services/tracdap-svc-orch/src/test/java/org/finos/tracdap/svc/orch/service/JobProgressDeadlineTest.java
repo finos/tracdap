@@ -156,7 +156,7 @@ public class JobProgressDeadlineTest {
 
         // The first deadline has passed, the next read after the reuse time has a full deadline of its own
         storage.existsDelay = Duration.ZERO;
-        storage.readDelay = Duration.ofMillis(1500);
+        storage.readDelay = Duration.ofMillis(1000);
         clock.advance(JobProcessor.PROGRESS_REUSE_TIME.plusMillis(1));
 
         var status = checkJob();

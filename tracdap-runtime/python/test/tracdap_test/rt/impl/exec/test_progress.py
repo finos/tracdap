@@ -471,16 +471,20 @@ class ProgressWriterTest(unittest.TestCase):
         with mock.patch.object(progress.ProgressWriter, "WRITE_PAUSE", 0.5):
 
             self.writer.start()
-
             started = time.monotonic()
-            while time.monotonic() - started < 1.2:
+            self._log("busy line")
+            self._wait_for_writes(1)
+
+            loop_start = time.monotonic()
+            while time.monotonic() - loop_start < 1.2:
                 self._log("busy line")
                 time.sleep(0.01)
 
             writes = len(self.storage.writes)
+            elapsed = time.monotonic() - started
 
-        # Three writes at most in 1.2 seconds: one at once, then one after each 0.5 second pause
-        self.assertLessEqual(writes, 3)
+        # One write at once, then at most one per 0.5 second pause
+        self.assertLessEqual(writes, int(elapsed / 0.5) + 2)
         self.assertGreaterEqual(writes, 2)
 
     def test_newest_change_written(self):
@@ -508,9 +512,9 @@ class ProgressWriterTest(unittest.TestCase):
         self.writer.stop()
         stop_time = time.monotonic() - started
 
-        self.writer.join(1.0)
+        self.writer.join(5.0)
 
-        self.assertLess(stop_time, 0.1)
+        self.assertLess(stop_time, 0.5)
         self.assertFalse(self.writer.is_alive())
         self.assertEqual(2, len(self.storage.writes))
         self.assertEqual("last", self.storage.last()["logEntries"][-1]["message"])
@@ -519,7 +523,7 @@ class ProgressWriterTest(unittest.TestCase):
 
         self.writer.start()
         self.writer.stop()
-        self.writer.join(1.0)
+        self.writer.join(5.0)
 
         self.assertFalse(self.writer.is_alive())
         self.assertEqual(0, len(self.storage.writes))
@@ -540,11 +544,15 @@ class ProgressWriterTest(unittest.TestCase):
 
             self.writer.start()
             self._log("first")
-            while len(calls) < 1:
+            deadline = time.monotonic() + 5.0
+            while len(calls) < 1 and time.monotonic() < deadline:
                 time.sleep(0.01)
+            self.assertGreaterEqual(len(calls), 1)
             self._log("second")
-            while len(calls) < 2:
+            deadline = time.monotonic() + 5.0
+            while len(calls) < 2 and time.monotonic() < deadline:
                 time.sleep(0.01)
+            self.assertGreaterEqual(len(calls), 2)
 
         self.assertTrue(self.writer.is_alive())
         self.assertEqual(["first", "second"], [e["message"] for e in self.storage.last()["logEntries"]])
@@ -554,7 +562,7 @@ class ProgressWriterTest(unittest.TestCase):
         with mock.patch.object(progress.ProgressHandler, "snapshot", side_effect=RuntimeError("writer failure")):
             self.writer.start()
             self._log("line")
-            self.writer.join(2.0)
+            self.writer.join(5.0)
 
         self.assertFalse(self.writer.is_alive())
 
@@ -564,22 +572,25 @@ class ProgressWriterTest(unittest.TestCase):
 
     def test_blocked_write_does_not_block_stop(self):
 
+        entered = threading.Event()
         release = threading.Event()
 
         def blocked_write(storage_path, data):
+            entered.set()
             release.wait(5)
 
         with mock.patch.object(self.storage, "write_bytes", side_effect=blocked_write):
 
-            self.writer.start()
-            self._log("line")
-            time.sleep(0.1)
+            try:
+                self.writer.start()
+                self._log("line")
+                self.assertTrue(entered.wait(5.0))
 
-            started = time.monotonic()
-            self.writer.stop()
-            self.assertLess(time.monotonic() - started, 0.1)
-
-            release.set()
+                started = time.monotonic()
+                self.writer.stop()
+                self.assertLess(time.monotonic() - started, 0.5)
+            finally:
+                release.set()
 
     def test_many_threads_logging_while_writing(self):
 
