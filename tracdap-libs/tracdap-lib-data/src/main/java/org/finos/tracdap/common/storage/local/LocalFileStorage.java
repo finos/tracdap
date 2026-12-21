@@ -20,7 +20,6 @@ package org.finos.tracdap.common.storage.local;
 import org.finos.tracdap.common.data.IExecutionContext;
 import org.finos.tracdap.common.data.IDataContext;
 import org.finos.tracdap.common.exception.EStartup;
-import org.finos.tracdap.common.exception.ETrac;
 import org.finos.tracdap.common.storage.*;
 
 import io.netty.channel.EventLoopGroup;
@@ -189,29 +188,19 @@ public class LocalFileStorage extends CommonFileStorage {
     @Override
     protected CompletionStage<Boolean> fsExists(String storagePath, IExecutionContext execContext) {
 
-        try {
-            var absolutePath = resolveAndCheckPath(EXISTS_OPERATION, storagePath);
-            var exists = Files.exists(absolutePath, LinkOption.NOFOLLOW_LINKS);
+        var absolutePath = resolveAndCheckPath(EXISTS_OPERATION, storagePath);
+        var exists = Files.exists(absolutePath, LinkOption.NOFOLLOW_LINKS);
 
-            return CompletableFuture.completedFuture(exists);
-        }
-        catch (IOException | ETrac e) {
-            return CompletableFuture.failedFuture(new CompletionException(e));
-        }
+        return CompletableFuture.completedFuture(exists);
     }
 
     @Override
     protected CompletionStage<Boolean> fsDirExists(String storagePath, IExecutionContext execContext) {
 
-        try {
-            var absolutePath = resolveAndCheckPath(EXISTS_OPERATION, storagePath);
-            var exists = Files.isDirectory(absolutePath, LinkOption.NOFOLLOW_LINKS);
+        var absolutePath = resolveAndCheckPath(EXISTS_OPERATION, storagePath);
+        var exists = Files.isDirectory(absolutePath, LinkOption.NOFOLLOW_LINKS);
 
-            return CompletableFuture.completedFuture(exists);
-        }
-        catch (IOException | ETrac e) {
-            return CompletableFuture.failedFuture(new CompletionException(e));
-        }
+        return CompletableFuture.completedFuture(exists);
     }
 
     @Override
@@ -223,7 +212,7 @@ public class LocalFileStorage extends CommonFileStorage {
 
             return CompletableFuture.completedFuture(fileStat);
         }
-        catch (IOException | ETrac e) {
+        catch (IOException e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -257,7 +246,7 @@ public class LocalFileStorage extends CommonFileStorage {
                 return CompletableFuture.completedFuture(entries);
             }
         }
-        catch (IOException | ETrac e) {
+        catch (IOException e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
         catch (CompletionException e) {
@@ -347,7 +336,7 @@ public class LocalFileStorage extends CommonFileStorage {
 
             return CompletableFuture.completedFuture(null);
         }
-        catch (IOException | ETrac e) {
+        catch (IOException e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -361,7 +350,7 @@ public class LocalFileStorage extends CommonFileStorage {
 
             return CompletableFuture.completedFuture(null);
         }
-        catch (IOException | ETrac e) {
+        catch (IOException e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -395,7 +384,7 @@ public class LocalFileStorage extends CommonFileStorage {
 
             return CompletableFuture.completedFuture(null);
         }
-        catch (IOException | ETrac e) {
+        catch (IOException e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -426,7 +415,7 @@ public class LocalFileStorage extends CommonFileStorage {
             return read.handle((bytesRead, error) ->
                     fsReadChunkCallback(storagePath, size, channel, buffer, bytesRead, error));
         }
-        catch (IOException | ETrac e) {
+        catch (IOException e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -495,7 +484,7 @@ public class LocalFileStorage extends CommonFileStorage {
             return rootPath.resolve(storagePath);
     }
 
-    private Path resolveAndCheckPath(String operation, String storagePath) throws IOException {
+    private Path resolveAndCheckPath(String operation, String storagePath) {
 
         var absolutePath = resolvePath(storagePath);
         checkNoSymlinks(rootPath, absolutePath, operation, storagePath, errors);
@@ -505,7 +494,7 @@ public class LocalFileStorage extends CommonFileStorage {
     static void checkNoSymlinks(
             Path rootPath, Path absolutePath,
             String operation, String storagePath,
-            StorageErrors errors) throws IOException {
+            StorageErrors errors) {
 
         var normalized = absolutePath.normalize();
 
@@ -514,22 +503,6 @@ public class LocalFileStorage extends CommonFileStorage {
 
         if (Files.isSymbolicLink(rootPath) || hasSymlinkUnder(rootPath, normalized))
             throw errors.explicitError(operation, storagePath, ACCESS_DENIED);
-
-        // Verify the deepest existing path inside rootPath canonically resolves under rootPath
-        var realRoot = rootPath.toRealPath();
-        var existing = normalized;
-
-        while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
-            if (existing.equals(rootPath))
-                break;
-            existing = existing.getParent();
-        }
-
-        if (existing != null && Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
-            var realExisting = existing.toRealPath();
-            if (!realExisting.startsWith(realRoot))
-                throw errors.explicitError(operation, storagePath, ACCESS_DENIED);
-        }
     }
 
     private static boolean hasSymlinkUnder(Path base, Path target) {
