@@ -25,13 +25,16 @@ import org.finos.tracdap.config.RuntimeConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.Closeable;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -41,6 +44,13 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     public static final String CONFIG_VENV_PATH = "venvPath";
     public static final String CONFIG_BATCH_DIR = "batchDir";
     public static final String CONFIG_BATCH_PERSIST = "batchPersist";
+
+    /**
+     * Optional whitespace-separated command prefix prepended before the batch command
+     * (for example, {@code /usr/bin/sudo -n -u trac_runtime -g trac -- /opt/trac/runtime/bin/trac-job-launch}).
+     * Blank or unset values are treated as unset.
+     */
+    public static final String CONFIG_LAUNCH_PREFIX = "launchPrefix";
 
     public static final String PROCESS_USERNAME_PROPERTY = "user.name";
 
@@ -52,6 +62,34 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     private static final String VENV_ENV_VAR = "VIRTUAL_ENV";
     private static final List<String> TRAC_CMD_ARGS = List.of("-m", "tracdap.rt.launch");
 
+    private static final Set<String> POSIX_ENV_ALLOWLIST = Set.of(
+            "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+            "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+            "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "no_proxy");
+
+    private static final Set<String> WINDOWS_ENV_ALLOWLIST = Set.of(
+            "SystemRoot", "WINDIR", "TEMP", "TMP",
+            "PATHEXT", "COMSPEC", "LOCALAPPDATA", "USERPROFILE");
+
+    private static final Set<String> POSIX_ENV_ALLOWLIST_UPPER = POSIX_ENV_ALLOWLIST.stream()
+            .map(s -> s.toUpperCase(Locale.ROOT))
+            .collect(Collectors.toUnmodifiableSet());
+
+    private static final Set<String> WINDOWS_ENV_ALLOWLIST_UPPER = WINDOWS_ENV_ALLOWLIST.stream()
+            .map(s -> s.toUpperCase(Locale.ROOT))
+            .collect(Collectors.toUnmodifiableSet());
+
+    private static final String PERMS_BATCH_DIR = "rwxr-x---";
+    private static final String PERMS_CONFIG_VOLUME = "rwxr-x---";
+    private static final String PERMS_CONFIG_FILE = "rw-r-----";
+    private static final String PERMS_SCRATCH_VOLUME = "rwxrwx---";
+    private static final String PERMS_OUTPUT_VOLUME = "rwx------";
+
+    private static final long STOP_EOF_GRACE_SECONDS = 9L;
+    private static final long DIRECT_EOF_GRACE_SECONDS = 2L;
+    private static final long DIRECT_TERM_GRACE_SECONDS = 2L;
+
     private static final String BATCH_FAILED_MESSAGE = "Local batch terminated with non-zero exit code [%d]";
 
     // Do not enable the runtime API for local batches yet (i.e. stick with the current behavior)
@@ -62,6 +100,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     private final Path tracRuntimeVenv;
     private final Path batchRootDir;
     private final boolean batchPersist;
+    private final List<String> launchPrefix;
     private final String batchUser;
 
     private final Map<Long, Process> processMap = new HashMap<>();
@@ -72,6 +111,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         this.tracRuntimeVenv = prepareVenvPath(properties);
         this.batchRootDir = prepareBatchRootDir(properties);
         this.batchPersist = prepareBatchPersist(properties);
+        this.launchPrefix = prepareLaunchPrefix(properties);
         this.batchUser = lookupBatchUser();
     }
 
@@ -109,6 +149,8 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                 fixSandboxPermissions(batchDir);
                 batchDirOwner = Files.getOwner(batchDir);
             }
+
+            setPosixPermissions(batchDir, PERMS_BATCH_DIR);
 
             var batchState = new LocalBatchState(batchDir.toString());
 
@@ -163,6 +205,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             var volumeDir = batchDir.resolve(volumeName);
 
             Files.createDirectory(volumeDir);
+            setPosixPermissions(volumeDir, volumePermissions(volumeType));
 
             return batchState.withVolume(volumeName);
         }
@@ -212,6 +255,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             var filePath = volumeDir.resolve(fileName);
 
             Files.write(filePath, fileContent, StandardOpenOption.CREATE_NEW);
+            setPosixPermissions(filePath, PERMS_CONFIG_FILE);
 
             return batchState;
         }
@@ -241,6 +285,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                     .collect(Collectors.toList());
 
             var processArgs = new ArrayList<String>();
+            processArgs.addAll(launchPrefix);
 
             // Override launch command for TRAC to handle Windows execution environment
             if (launchCmd.isTrac()) {
@@ -264,6 +309,9 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             pb.directory(batchDir.toFile());
 
             var env = pb.environment();
+            var filteredEnv = filterEnvironment(env);
+            env.clear();
+            env.putAll(filteredEnv);
             env.put(VENV_ENV_VAR, tracRuntimeVenv.toString());
             env.putAll(batchConfig.getEnvironment());
 
@@ -314,10 +362,19 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                     : null;
 
             if (process != null) {
+                try {
+                    // Close stdin first to signal EOF to the wrapper supervisor (or child process).
+                    closeQuietly(process.getOutputStream());
 
-                if (process.isAlive()) {
-                    log.warn("Process for job [{}] is not complete, it will be forcibly terminated", jobKey);
-                    process.destroyForcibly();
+                    if (process.isAlive()) {
+                        log.warn("Process for job [{}] is not complete, shutting it down", jobKey);
+                        stopProcess(jobKey, process);
+                    }
+                }
+                finally {
+                    closeQuietly(process.getOutputStream());
+                    closeQuietly(process.getInputStream());
+                    closeQuietly(process.getErrorStream());
                 }
             }
             else if (pid != 0L) {
@@ -330,23 +387,42 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
                     log.info("Cleaning up sandbox directory [{}]...", batchDir);
 
-                    try (var files = Files.walk(batchDir)) {
+                    try {
+                        Files.walkFileTree(batchDir, new SimpleFileVisitor<>() {
+                            @Override
+                            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                                try {
+                                    Files.deleteIfExists(file);
+                                }
+                                catch (IOException e) {
+                                    log.warn("Failed to delete sandbox file [{}]: {}", file, e.getMessage(), e);
+                                }
+                                return FileVisitResult.CONTINUE;
+                            }
 
-                        files.sorted(Comparator.reverseOrder()).forEach(f -> {
-                            try { Files.delete(f); }
-                            catch (IOException e) { throw new CompletionException(e); }
+                            @Override
+                            public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                                log.warn("Failed to visit sandbox entry [{}]: {}", file, exc.getMessage(), exc);
+                                return FileVisitResult.CONTINUE;
+                            }
+
+                            @Override
+                            public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
+                                if (exc != null) {
+                                    log.warn("Error traversing sandbox directory [{}]: {}", dir, exc.getMessage(), exc);
+                                }
+                                try {
+                                    Files.deleteIfExists(dir);
+                                }
+                                catch (IOException e) {
+                                    log.warn("Failed to delete sandbox directory [{}]: {}", dir, e.getMessage(), e);
+                                }
+                                return FileVisitResult.CONTINUE;
+                            }
                         });
                     }
                     catch (IOException e) {
                         log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
-                    }
-                    catch (UncheckedIOException e) {
-                        var cause = e.getCause();
-                        log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, cause.getMessage(), cause);
-                    }
-                    catch (CompletionException e) {
-                        var cause = e.getCause();
-                        log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, cause.getMessage(), cause);
                     }
                 }
                 else {
@@ -420,9 +496,9 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
         var batchDir = Path.of(batchState.getBatchDir());
         var volumeDir = batchDir.resolve(volumeName);
-        var filePath = volumeDir.resolve(fileName);
+        var resolved = resolveSafeOutputFile(volumeDir, fileName);
 
-        return Files.exists(filePath);
+        return resolved.status == OutputFileStatus.OK;
     }
 
     @Override
@@ -446,9 +522,28 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
             var batchDir = Path.of(batchState.getBatchDir());
             var volumeDir = batchDir.resolve(volumeName);
-            var filePath = volumeDir.resolve(fileName);
+            var resolved = resolveSafeOutputFile(volumeDir, fileName);
 
-            return Files.readAllBytes(filePath);
+            if (resolved.status == OutputFileStatus.NOT_FOUND) {
+                var message = String.format("Executor read failed for [%s]: File not found", fileName);
+                throw new EExecutorFailure(message);
+            }
+
+            if (resolved.status == OutputFileStatus.UNSAFE) {
+                var message = String.format(
+                        "Executor read denied for [%s]: path is not a regular file within volume [%s]",
+                        fileName, volumeName);
+                log.error(message);
+                throw new EExecutorAccess(message);
+            }
+
+            var readOptions = IS_WINDOWS
+                    ? new OpenOption[] { StandardOpenOption.READ }
+                    : new OpenOption[] { StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS };
+
+            try (var stream = Files.newInputStream(resolved.path, readOptions)) {
+                return stream.readAllBytes();
+            }
         }
         // TODO: These error messages will not be meaningful to users
         catch (NoSuchFileException e) {
@@ -529,6 +624,187 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             return false;
 
         return Boolean.parseBoolean(batchPersist);
+    }
+
+    private List<String> prepareLaunchPrefix(Properties properties) {
+
+        var rawPrefix = properties.getProperty(CONFIG_LAUNCH_PREFIX);
+
+        if (rawPrefix == null || rawPrefix.isBlank())
+            return List.of();
+
+        return List.of(rawPrefix.trim().split("\\s+"));
+    }
+
+    private Map<String, String> filterEnvironment(Map<String, String> source) {
+
+        var filtered = new LinkedHashMap<String, String>();
+
+        for (var entry : source.entrySet()) {
+            var key = entry.getKey();
+            if (isAllowedEnvVar(key))
+                filtered.put(key, entry.getValue());
+        }
+
+        return filtered;
+    }
+
+    private boolean isAllowedEnvVar(String key) {
+
+        if (IS_WINDOWS) {
+            var upper = key.toUpperCase(Locale.ROOT);
+            return POSIX_ENV_ALLOWLIST_UPPER.contains(upper) || WINDOWS_ENV_ALLOWLIST_UPPER.contains(upper);
+        }
+
+        return POSIX_ENV_ALLOWLIST.contains(key);
+    }
+
+    private String volumePermissions(BatchVolumeType volumeType) {
+
+        switch (volumeType) {
+            case CONFIG_VOLUME:
+                return PERMS_CONFIG_VOLUME;
+            case SCRATCH_VOLUME:
+                return PERMS_SCRATCH_VOLUME;
+            case OUTPUT_VOLUME:
+                return PERMS_OUTPUT_VOLUME;
+            default:
+                throw new EUnexpected();
+        }
+    }
+
+    private void setPosixPermissions(Path path, String permString) throws IOException {
+
+        if (Files.getFileAttributeView(path, PosixFileAttributeView.class) != null) {
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(permString));
+        }
+    }
+
+    private void stopProcess(String jobKey, Process process) {
+
+        try {
+            if (!launchPrefix.isEmpty()) {
+                if (!process.waitFor(STOP_EOF_GRACE_SECONDS, TimeUnit.SECONDS)) {
+                    log.warn("Process for job [{}] did not exit within {}s after stdin EOF, attempting forced termination",
+                            jobKey, STOP_EOF_GRACE_SECONDS);
+                    process.destroyForcibly();
+                }
+            }
+            else {
+                if (process.waitFor(DIRECT_EOF_GRACE_SECONDS, TimeUnit.SECONDS))
+                    return;
+
+                process.destroy();
+                if (process.waitFor(DIRECT_TERM_GRACE_SECONDS, TimeUnit.SECONDS))
+                    return;
+
+                log.warn("Process for job [{}] did not exit after SIGTERM, forcibly terminating", jobKey);
+                process.destroyForcibly();
+                process.waitFor(DIRECT_TERM_GRACE_SECONDS, TimeUnit.SECONDS);
+            }
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("Interrupted while waiting for job [{}] to terminate", jobKey, e);
+        }
+    }
+
+    private void closeQuietly(Closeable stream) {
+
+        if (stream == null)
+            return;
+
+        try {
+            stream.close();
+        }
+        catch (IOException e) {
+            log.debug("Failed to close process stream: {}", e.getMessage());
+        }
+    }
+
+    private enum OutputFileStatus {
+        OK,
+        NOT_FOUND,
+        UNSAFE
+    }
+
+    private static final class OutputFileResolution {
+        final OutputFileStatus status;
+        final Path path;
+
+        private OutputFileResolution(OutputFileStatus status, Path path) {
+            this.status = status;
+            this.path = path;
+        }
+
+        static OutputFileResolution ok(Path path) {
+            return new OutputFileResolution(OutputFileStatus.OK, path);
+        }
+
+        static OutputFileResolution notFound() {
+            return new OutputFileResolution(OutputFileStatus.NOT_FOUND, null);
+        }
+
+        static OutputFileResolution unsafe() {
+            return new OutputFileResolution(OutputFileStatus.UNSAFE, null);
+        }
+    }
+
+    private OutputFileResolution resolveSafeOutputFile(Path volumeDir, String fileName) {
+
+        if (fileName == null || fileName.isBlank())
+            return OutputFileResolution.unsafe();
+
+        final Path relativeName;
+        try {
+            relativeName = Path.of(fileName);
+        }
+        catch (InvalidPathException e) {
+            return OutputFileResolution.unsafe();
+        }
+
+        if (relativeName.isAbsolute())
+            return OutputFileResolution.unsafe();
+
+        if (Files.isSymbolicLink(volumeDir))
+            return OutputFileResolution.unsafe();
+
+        if (!Files.exists(volumeDir, LinkOption.NOFOLLOW_LINKS))
+            return OutputFileResolution.notFound();
+
+        if (!Files.isDirectory(volumeDir, LinkOption.NOFOLLOW_LINKS))
+            return OutputFileResolution.unsafe();
+
+        var normalizedVolume = volumeDir.toAbsolutePath().normalize();
+        var normalizedFile = normalizedVolume.resolve(relativeName).normalize();
+
+        if (!normalizedFile.startsWith(normalizedVolume) || normalizedFile.equals(normalizedVolume))
+            return OutputFileResolution.unsafe();
+
+        var current = normalizedVolume;
+        for (var component : normalizedVolume.relativize(normalizedFile)) {
+            current = current.resolve(component);
+            if (Files.isSymbolicLink(current))
+                return OutputFileResolution.unsafe();
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS))
+                return OutputFileResolution.notFound();
+        }
+
+        if (!Files.isRegularFile(normalizedFile, LinkOption.NOFOLLOW_LINKS))
+            return OutputFileResolution.unsafe();
+
+        try {
+            var realVolume = normalizedVolume.toRealPath();
+            var realFile = normalizedFile.toRealPath();
+            if (!realFile.startsWith(realVolume))
+                return OutputFileResolution.unsafe();
+        }
+        catch (IOException e) {
+            log.warn("Failed to resolve canonical path for output file [{}]: {}", fileName, e.getMessage());
+            return OutputFileResolution.unsafe();
+        }
+
+        return OutputFileResolution.ok(normalizedFile);
     }
 
     private String lookupBatchUser() {
