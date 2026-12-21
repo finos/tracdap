@@ -78,7 +78,7 @@ public class LocalStorageSymlinkTest {
     void tearDown() {
 
         storage.close();
-        eventExecutor.shutdownGracefully();
+        eventExecutor.shutdownGracefully().syncUninterruptibly();
         allocator.close();
     }
 
@@ -97,7 +97,9 @@ public class LocalStorageSymlinkTest {
         assertAccessDenied(storage.stat("evil.txt", dataContext).toCompletableFuture());
         assertAccessDenied(storage.size("evil.txt", dataContext).toCompletableFuture());
         assertAccessDenied(storage.ls(".", dataContext).toCompletableFuture());
+        assertAccessDenied(storage.rm("evil.txt", dataContext).toCompletableFuture());
         assertAccessDenied(storage.readChunk("evil.txt", 0, 4, dataContext).toCompletableFuture());
+        Assertions.assertTrue(Files.exists(outsideSecret));
 
         var readFuture = Flows.fold(
                 storage.reader("evil.txt", dataContext),
@@ -167,6 +169,22 @@ public class LocalStorageSymlinkTest {
     }
 
     @Test
+    void directReaderOnSymlink_rejectedAtOpen() throws Exception {
+
+        var linkPath = Files.createSymbolicLink(storageRoot.resolve("race_read.txt"), outsideSecret);
+        var reader = new LocalFileReader(
+                storageRoot, "race_read.txt", linkPath,
+                dataContext,
+                new LocalStorageErrors("TEST_STORAGE"));
+
+        var readFuture = Flows.fold(
+                reader,
+                (acc, buf) -> { buf.close(); return acc; },
+                null).toCompletableFuture();
+        assertAccessDenied(readFuture);
+    }
+
+    @Test
     void directWriterOnSymlink_rejectedAtOpen() throws Exception {
 
         var linkPath = Files.createSymbolicLink(storageRoot.resolve("race.txt"), outsideSecret);
@@ -179,6 +197,8 @@ public class LocalStorageSymlinkTest {
 
         try {
             Flows.publish(Stream.of(buf)).subscribe(writer);
+            // Queue a trailing completion to confirm failed doStart() sets gotError and ignores it cleanly
+            writer.onComplete();
             assertAccessDenied(signal);
         }
         finally {
