@@ -165,18 +165,18 @@ public class LocalFileWriter implements Flow.Subscriber<ArrowBuf> {
 
         try {
 
-            LocalFileStorage.checkNoSymlinks(rootPath, absolutePath, WRITE_OPERATION, storagePath, errors);
+            var safePath = LocalFileStorage.checkNoSymlinks(rootPath, absolutePath, WRITE_OPERATION, storagePath, errors);
 
             // Open options will overwrite and truncate content if the file already exists
             // This is in line with bucket semantics
 
             this.channel = AsynchronousFileChannel.open(
-                    absolutePath,
+                    safePath,
                     Set.of(WRITE, CREATE, TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS),
                     executor);
             this.writeHandler = new ChunkWriteHandler();
 
-            log.info("File channel open for writing: [{}]", absolutePath);
+            log.info("File channel open for writing: [{}]", safePath);
 
             // We want to keep at least MIN_REQUESTS chunks in the buffer, so start with double that
             var initialRequest = CHUNK_BUFFER_MIN_REQUESTS * 2;
@@ -186,10 +186,8 @@ public class LocalFileWriter implements Flow.Subscriber<ArrowBuf> {
         }
         catch (Exception e) {
 
-            subscription.cancel();
-
-            var eStorage = errors.handleException(WRITE_OPERATION, storagePath, e);
-            signal.completeExceptionally(eStorage);
+            gotError = true;
+            handleError(e, true);
         }
     }
 
@@ -412,10 +410,11 @@ public class LocalFileWriter implements Flow.Subscriber<ArrowBuf> {
             if (channel != null) {
                 channel.close();
 
-                // Try to remove the partially written file
-                Files.deleteIfExists(absolutePath);
+                // Re-verify no symlink was introduced before removing the partially written file
+                var safePath = LocalFileStorage.checkNoSymlinks(rootPath, absolutePath, WRITE_OPERATION, storagePath, errors);
+                Files.deleteIfExists(safePath);
 
-                log.info("File channel closed: [{}]", absolutePath);
+                log.info("File channel closed: [{}]", safePath);
             }
 
             signal.completeExceptionally(eWrapped);

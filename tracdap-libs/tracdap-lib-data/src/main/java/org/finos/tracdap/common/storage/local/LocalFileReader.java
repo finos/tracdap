@@ -164,10 +164,10 @@ public class LocalFileReader implements Flow.Publisher<ArrowBuf> {
 
         try {
 
-            LocalFileStorage.checkNoSymlinks(rootPath, absolutePath, READ_OPERATION, storagePath, errors);
+            var safePath = LocalFileStorage.checkNoSymlinks(rootPath, absolutePath, READ_OPERATION, storagePath, errors);
 
             this.channel = AsynchronousFileChannel.open(
-                    absolutePath,
+                    safePath,
                     Set.of(READ, LinkOption.NOFOLLOW_LINKS),
                     executor);
             this.readHandler = new ChunkReadHandler();

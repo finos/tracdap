@@ -171,6 +171,51 @@ public class LocalStorageRootTest {
         Assertions.assertFalse(Files.exists(outside.resolve("datasets")));
     }
 
+    @Test
+    void danglingRootSymlink_rejected() throws Exception {
+
+        var missing = tempDir.resolve("missing_target");
+        var linkRoot = Files.createSymbolicLink(tempDir.resolve("dangling_root"), missing);
+
+        Assertions.assertThrows(EStartup.class, () -> localStorage(linkRoot).start(elg));
+        Assertions.assertThrows(EStartup.class, () -> localStorage(linkRoot).start(elg, true));
+        Assertions.assertFalse(Files.exists(missing));
+    }
+
+    @Test
+    void existingRootOutsideCreateUnder_allowed() throws Exception {
+
+        var base = Files.createDirectory(tempDir.resolve("tenant"));
+        var existingOutside = Files.createDirectory(tempDir.resolve("custom_mount"));
+
+        var storage = localStorage(existingOutside, base);
+        storage.start(elg);
+        storage.stop();
+
+        var storageCreate = localStorage(existingOutside, base);
+        storageCreate.start(elg, true);
+        storageCreate.stop();
+    }
+
+    @Test
+    void symlinkedParentOrCreateUnder_allowed() throws Exception {
+
+        var realParent = Files.createDirectory(tempDir.resolve("real_parent"));
+        var linkParent = Files.createSymbolicLink(tempDir.resolve("link_parent"), realParent);
+
+        var directRoot = linkParent.resolve("TENANT_1");
+        var directStorage = localStorage(directRoot);
+        directStorage.start(elg, true);
+        Assertions.assertTrue(Files.isDirectory(realParent.resolve("TENANT_1")));
+        directStorage.stop();
+
+        var nestedRoot = linkParent.resolve("TENANT_2").resolve("datasets");
+        var nestedStorage = localStorage(nestedRoot, linkParent);
+        nestedStorage.start(elg, true);
+        Assertions.assertTrue(Files.isDirectory(realParent.resolve("TENANT_2").resolve("datasets")));
+        nestedStorage.stop();
+    }
+
     private LocalFileStorage localStorage(Path rootPath) {
 
         return localStorage(rootPath, null);

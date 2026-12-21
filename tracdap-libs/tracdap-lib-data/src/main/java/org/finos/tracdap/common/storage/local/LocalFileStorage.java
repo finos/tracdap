@@ -93,22 +93,15 @@ public class LocalFileStorage extends CommonFileStorage {
     private boolean canCreateRoot() {
 
         // Below a create-under folder the root and any missing parents are created, the folder itself must exist
-        if (createUnder != null) {
-            if (!rootPath.startsWith(createUnder) || rootPath.equals(createUnder))
-                return false;
-
-            if (Files.isSymbolicLink(createUnder) || !Files.isDirectory(createUnder, LinkOption.NOFOLLOW_LINKS))
-                return false;
-
-            return !hasSymlinkUnder(createUnder, rootPath);
-        }
+        if (createUnder != null)
+            return rootPath.startsWith(createUnder)
+                    && !rootPath.equals(createUnder)
+                    && Files.isDirectory(createUnder)
+                    && !hasSymlinkUnder(createUnder, rootPath);
 
         // Otherwise only the root itself is created, a missing parent means the path or the volume is wrong
         var parent = rootPath.getParent();
-        return parent != null
-                && !Files.isSymbolicLink(parent)
-                && Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)
-                && !Files.isSymbolicLink(rootPath);
+        return parent != null && Files.isDirectory(parent) && !isSymlinkOrReparsePoint(rootPath);
     }
 
     @Override
@@ -116,7 +109,8 @@ public class LocalFileStorage extends CommonFileStorage {
 
         // These are just checks, no need to initialize anything
 
-        if (Files.isSymbolicLink(rootPath) || (createUnder != null && hasSymlinkUnder(createUnder, rootPath))) {
+        if (isSymlinkOrReparsePoint(rootPath)
+                || (createUnder != null && rootPath.startsWith(createUnder) && hasSymlinkUnder(createUnder, rootPath))) {
             var err = String.format("Storage root path must not traverse or be a symbolic link: %s [%s]", storageKey, rootPath);
             log.error(err);
             throw new EStartup(err);
@@ -291,7 +285,7 @@ public class LocalFileStorage extends CommonFileStorage {
         var attrType = BasicFileAttributes.class;
         var attrs = Files.readAttributes(absolutePath, attrType, LinkOption.NOFOLLOW_LINKS);
 
-        if (attrs.isSymbolicLink())
+        if (attrs.isSymbolicLink() || attrs.isOther())
             throw errors.explicitError(STAT_OPERATION, storagePath, ACCESS_DENIED);
 
         if (!attrs.isRegularFile() && !attrs.isDirectory())
@@ -487,11 +481,10 @@ public class LocalFileStorage extends CommonFileStorage {
     private Path resolveAndCheckPath(String operation, String storagePath) {
 
         var absolutePath = resolvePath(storagePath);
-        checkNoSymlinks(rootPath, absolutePath, operation, storagePath, errors);
-        return absolutePath;
+        return checkNoSymlinks(rootPath, absolutePath, operation, storagePath, errors);
     }
 
-    static void checkNoSymlinks(
+    static Path checkNoSymlinks(
             Path rootPath, Path absolutePath,
             String operation, String storagePath,
             StorageErrors errors) {
@@ -501,8 +494,10 @@ public class LocalFileStorage extends CommonFileStorage {
         if (!normalized.startsWith(rootPath))
             throw errors.explicitError(operation, storagePath, STORAGE_PATH_OUTSIDE_ROOT);
 
-        if (Files.isSymbolicLink(rootPath) || hasSymlinkUnder(rootPath, normalized))
+        if (isSymlinkOrReparsePoint(rootPath) || hasSymlinkUnder(rootPath, normalized))
             throw errors.explicitError(operation, storagePath, ACCESS_DENIED);
+
+        return normalized;
     }
 
     private static boolean hasSymlinkUnder(Path base, Path target) {
@@ -520,10 +515,24 @@ public class LocalFileStorage extends CommonFileStorage {
 
             current = current.resolve(part);
 
-            if (Files.isSymbolicLink(current))
+            if (isSymlinkOrReparsePoint(current))
                 return true;
         }
 
         return false;
+    }
+
+    private static boolean isSymlinkOrReparsePoint(Path path) {
+
+        try {
+            var attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return attrs.isSymbolicLink() || attrs.isOther();
+        }
+        catch (NoSuchFileException e) {
+            return false;
+        }
+        catch (IOException e) {
+            return Files.isSymbolicLink(path);
+        }
     }
 }
