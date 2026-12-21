@@ -36,10 +36,13 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
     private LocalBatchExecutor localExecutor;
 
     @BeforeEach
-    public void setupExecutor(@TempDir Path tempDir) {
+    public void setupExecutor(@TempDir Path tempDir) throws Exception {
+
+        var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
 
         var executorProps = new Properties();
-        executorProps.setProperty("venvPath", tempDir.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
 
         localExecutor = new LocalBatchExecutor(executorProps);
         executor = localExecutor;
@@ -69,6 +72,33 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         localExecutor.deleteBatch(jobKey, batchState);
 
         Assertions.assertFalse(Files.exists(batchDir));
+    }
+
+    @Test
+    void deleteBatch_beforeSubmit_batchPersistRetainsDir(@TempDir Path tempDir) throws Exception {
+
+        var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
+
+        var executorProps = new Properties();
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_PERSIST, "true");
+
+        var persistExecutor = new LocalBatchExecutor(executorProps);
+        persistExecutor.start();
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = persistExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        batchState = persistExecutor.addVolume(jobKey, batchState, "config", BatchVolumeType.CONFIG_VOLUME);
+        batchState = persistExecutor.addFile(
+                jobKey, batchState, "config", "sys_config.json",
+                "{}".getBytes(StandardCharsets.UTF_8));
+
+        persistExecutor.deleteBatch(jobKey, batchState);
+
+        Assertions.assertTrue(Files.exists(batchDir.resolve("config").resolve("sys_config.json")));
     }
 
     @Test
