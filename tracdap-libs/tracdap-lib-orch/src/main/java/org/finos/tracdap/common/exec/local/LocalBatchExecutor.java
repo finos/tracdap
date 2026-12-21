@@ -26,6 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.file.*;
 import java.time.Duration;
@@ -304,42 +305,66 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
         var batchState = validState(state);
         var batchDir = Paths.get(batchState.getBatchDir());
-        var process = processMap.get(batchState.getPid());
+        var pid = batchState.getPid();
 
-        if (process == null)
-            throw new EUnexpected();  // TODO
+        try {
 
-        if (process.isAlive()) {
-            log.warn("Process for job [{}] is not complete, it will be forcibly terminated", jobKey);
-            process.destroyForcibly();
-        }
+            var process = pid != 0L
+                    ? processMap.get(pid)
+                    : null;
 
-        if (!batchPersist) {
+            if (process != null) {
 
-            log.info("Cleaning up sandbox directory [{}]...", batchDir);
-
-            try (var files = Files.walk(batchDir)) {
-
-                files.sorted(Comparator.reverseOrder()).forEach(f -> {
-                    try { Files.delete(f); }
-                    catch (IOException e) { throw new CompletionException(e); }
-                });
+                if (process.isAlive()) {
+                    log.warn("Process for job [{}] is not complete, it will be forcibly terminated", jobKey);
+                    process.destroyForcibly();
+                }
             }
-            catch (IOException e) {
-                log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
+            else if (pid != 0L) {
+                log.warn("Process handle not found for job [{}] (pid [{}]), skipping termination", jobKey, pid);
             }
-            catch (CompletionException e) {
-                var cause = e.getCause();
-                log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, cause.getMessage(), cause);
+
+            if (!batchPersist) {
+
+                if (Files.exists(batchDir, LinkOption.NOFOLLOW_LINKS)) {
+
+                    log.info("Cleaning up sandbox directory [{}]...", batchDir);
+
+                    try (var files = Files.walk(batchDir)) {
+
+                        files.sorted(Comparator.reverseOrder()).forEach(f -> {
+                            try { Files.delete(f); }
+                            catch (IOException e) { throw new CompletionException(e); }
+                        });
+                    }
+                    catch (IOException e) {
+                        log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
+                    }
+                    catch (UncheckedIOException e) {
+                        var cause = e.getCause();
+                        log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, cause.getMessage(), cause);
+                    }
+                    catch (CompletionException e) {
+                        var cause = e.getCause();
+                        log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, cause.getMessage(), cause);
+                    }
+                }
+                else {
+                    log.debug("Sandbox directory [{}] does not exist, skipping cleanup", batchDir);
+                }
+            }
+            else {
+
+                log.info("Sandbox directory [{}] will be retained", batchDir);
             }
         }
-        else {
+        finally {
 
-            log.info("Sandbox directory [{}] will be retained", batchDir);
+            if (pid != 0L) {
+                processMap.remove(pid);
+                completionLog.remove(pid);
+            }
         }
-
-        processMap.remove(batchState.getPid());
-        completionLog.remove(batchState.getPid());
     }
 
     @Override public BatchStatus
