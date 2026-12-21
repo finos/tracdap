@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.CompletionHandler;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -47,6 +48,7 @@ public class LocalFileReader implements Flow.Publisher<ArrowBuf> {
 
     private final Logger log = LoggerFactory.getLogger(getClass());
 
+    private final Path rootPath;
     private final String storagePath;
     private final Path absolutePath;
     private final BufferAllocator allocator;
@@ -67,10 +69,12 @@ public class LocalFileReader implements Flow.Publisher<ArrowBuf> {
     private boolean gotError;
 
     LocalFileReader(
+            Path rootPath,
             String storagePath, Path absolutePath,
             IDataContext dataContext,
             StorageErrors errors) {
 
+        this.rootPath = rootPath;
         this.storagePath = storagePath;
         this.absolutePath = absolutePath;
         this.allocator = dataContext.arrowAllocator();
@@ -160,7 +164,12 @@ public class LocalFileReader implements Flow.Publisher<ArrowBuf> {
 
         try {
 
-            this.channel = AsynchronousFileChannel.open(absolutePath, Set.of(READ), executor);
+            LocalFileStorage.checkNoSymlinks(rootPath, absolutePath, READ_OPERATION, storagePath, errors);
+
+            this.channel = AsynchronousFileChannel.open(
+                    absolutePath,
+                    Set.of(READ, LinkOption.NOFOLLOW_LINKS),
+                    executor);
             this.readHandler = new ChunkReadHandler();
 
             log.info("File channel open for reading: [{}]", absolutePath);
