@@ -149,6 +149,28 @@ public class LocalStorageRootTest {
         Assertions.assertFalse(Files.exists(base.resolve("TENANT_1")));
     }
 
+    @Test
+    void rootIsSymlink_rejected() throws Exception {
+
+        var outside = Files.createDirectory(tempDir.resolve("outside"));
+        var linkRoot = Files.createSymbolicLink(tempDir.resolve("link_root"), outside);
+
+        Assertions.assertThrows(EStartup.class, () -> localStorage(linkRoot).start(elg));
+        Assertions.assertThrows(EStartup.class, () -> localStorage(linkRoot).start(elg, true));
+    }
+
+    @Test
+    void createUnder_symlinkIntermediate_rejected() throws Exception {
+
+        var base = Files.createDirectory(tempDir.resolve("tenant"));
+        var outside = Files.createDirectory(tempDir.resolve("outside"));
+        Files.createSymbolicLink(base.resolve("TENANT_1"), outside);
+        var rootPath = base.resolve("TENANT_1").resolve("datasets");
+
+        Assertions.assertThrows(EStartup.class, () -> localStorage(rootPath, base).start(elg, true));
+        Assertions.assertFalse(Files.exists(outside.resolve("datasets")));
+    }
+
     private LocalFileStorage localStorage(Path rootPath) {
 
         return localStorage(rootPath, null);

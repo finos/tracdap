@@ -20,6 +20,7 @@ package org.finos.tracdap.common.storage.local;
 import org.finos.tracdap.common.data.IExecutionContext;
 import org.finos.tracdap.common.data.IDataContext;
 import org.finos.tracdap.common.exception.EStartup;
+import org.finos.tracdap.common.exception.ETrac;
 import org.finos.tracdap.common.storage.*;
 
 import io.netty.channel.EventLoopGroup;
@@ -71,7 +72,7 @@ public class LocalFileStorage extends CommonFileStorage {
     @Override
     public void start(EventLoopGroup eventLoopGroup, boolean createRoot) {
 
-        if (createRoot && !Files.exists(rootPath) && canCreateRoot()) {
+        if (createRoot && !Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS) && canCreateRoot()) {
 
             try {
                 log.info("Creating storage root path: {} [{}]", storageKey, rootPath);
@@ -93,12 +94,22 @@ public class LocalFileStorage extends CommonFileStorage {
     private boolean canCreateRoot() {
 
         // Below a create-under folder the root and any missing parents are created, the folder itself must exist
-        if (createUnder != null)
-            return rootPath.startsWith(createUnder) && !rootPath.equals(createUnder) && Files.isDirectory(createUnder);
+        if (createUnder != null) {
+            if (!rootPath.startsWith(createUnder) || rootPath.equals(createUnder))
+                return false;
+
+            if (Files.isSymbolicLink(createUnder) || !Files.isDirectory(createUnder, LinkOption.NOFOLLOW_LINKS))
+                return false;
+
+            return !hasSymlinkUnder(createUnder, rootPath);
+        }
 
         // Otherwise only the root itself is created, a missing parent means the path or the volume is wrong
         var parent = rootPath.getParent();
-        return parent != null && Files.isDirectory(parent);
+        return parent != null
+                && !Files.isSymbolicLink(parent)
+                && Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)
+                && !Files.isSymbolicLink(rootPath);
     }
 
     @Override
@@ -106,13 +117,19 @@ public class LocalFileStorage extends CommonFileStorage {
 
         // These are just checks, no need to initialize anything
 
-        if (!Files.exists(rootPath)) {
+        if (Files.isSymbolicLink(rootPath) || (createUnder != null && hasSymlinkUnder(createUnder, rootPath))) {
+            var err = String.format("Storage root path must not traverse or be a symbolic link: %s [%s]", storageKey, rootPath);
+            log.error(err);
+            throw new EStartup(err);
+        }
+
+        if (!Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)) {
             var err = String.format("Storage root path does not exist: %s [%s]", storageKey, rootPath);
             log.error(err);
             throw new EStartup(err);
         }
 
-        if (!Files.isDirectory(rootPath)) {
+        if (!Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
             var err = String.format("Storage root path is not a directory: %s [%s]", storageKey, rootPath);
             log.error(err);
             throw new EStartup(err);
@@ -172,31 +189,41 @@ public class LocalFileStorage extends CommonFileStorage {
     @Override
     protected CompletionStage<Boolean> fsExists(String storagePath, IExecutionContext execContext) {
 
-        var absolutePath = resolvePath(storagePath);
-        var exists = Files.exists(absolutePath);
+        try {
+            var absolutePath = resolveAndCheckPath(EXISTS_OPERATION, storagePath);
+            var exists = Files.exists(absolutePath, LinkOption.NOFOLLOW_LINKS);
 
-        return CompletableFuture.completedFuture(exists);
+            return CompletableFuture.completedFuture(exists);
+        }
+        catch (IOException | ETrac e) {
+            return CompletableFuture.failedFuture(new CompletionException(e));
+        }
     }
 
     @Override
     protected CompletionStage<Boolean> fsDirExists(String storagePath, IExecutionContext execContext) {
 
-        var absolutePath = resolvePath(storagePath);
-        var exists = Files.isDirectory(absolutePath);
+        try {
+            var absolutePath = resolveAndCheckPath(EXISTS_OPERATION, storagePath);
+            var exists = Files.isDirectory(absolutePath, LinkOption.NOFOLLOW_LINKS);
 
-        return CompletableFuture.completedFuture(exists);
+            return CompletableFuture.completedFuture(exists);
+        }
+        catch (IOException | ETrac e) {
+            return CompletableFuture.failedFuture(new CompletionException(e));
+        }
     }
 
     @Override
     protected CompletionStage<FileStat> fsGetFileInfo(String storagePath, IExecutionContext execContext) {
 
         try {
-            var absolutePath = resolvePath(storagePath);
+            var absolutePath = resolveAndCheckPath(STAT_OPERATION, storagePath);
             var fileStat = buildFileStat(absolutePath, storagePath);
 
             return CompletableFuture.completedFuture(fileStat);
         }
-        catch (IOException e) {
+        catch (IOException | ETrac e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -213,7 +240,7 @@ public class LocalFileStorage extends CommonFileStorage {
             IExecutionContext execContext) {
 
         try {
-            var absolutePath = resolvePath(storagePath);
+            var absolutePath = resolveAndCheckPath(LS_OPERATION, storagePath);
             var stat = buildFileStat(absolutePath, storagePath);
 
             if (stat.fileType != FileType.DIRECTORY) {
@@ -230,7 +257,7 @@ public class LocalFileStorage extends CommonFileStorage {
                 return CompletableFuture.completedFuture(entries);
             }
         }
-        catch (IOException e) {
+        catch (IOException | ETrac e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
         catch (CompletionException e) {
@@ -273,7 +300,10 @@ public class LocalFileStorage extends CommonFileStorage {
                 storagePath;
 
         var attrType = BasicFileAttributes.class;
-        var attrs = Files.readAttributes(absolutePath, attrType);
+        var attrs = Files.readAttributes(absolutePath, attrType, LinkOption.NOFOLLOW_LINKS);
+
+        if (attrs.isSymbolicLink())
+            throw errors.explicitError(STAT_OPERATION, storagePath, ACCESS_DENIED);
 
         if (!attrs.isRegularFile() && !attrs.isDirectory())
             throw errors.explicitError(STAT_OPERATION, storagePath, NOT_A_FILE_OR_DIRECTORY);
@@ -312,12 +342,12 @@ public class LocalFileStorage extends CommonFileStorage {
     protected CompletionStage<Void> fsCreateDir(String storagePath, IExecutionContext execContext) {
 
         try {
-            var absolutePath = resolvePath(storagePath);
+            var absolutePath = resolveAndCheckPath(MKDIR_OPERATION, storagePath);
             Files.createDirectories(absolutePath);
 
             return CompletableFuture.completedFuture(null);
         }
-        catch (IOException e) {
+        catch (IOException | ETrac e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -326,12 +356,12 @@ public class LocalFileStorage extends CommonFileStorage {
     protected CompletionStage<Void> fsDeleteFile(String storagePath, IExecutionContext execContext) {
 
         try {
-            var absolutePath = resolvePath(storagePath);
+            var absolutePath = resolveAndCheckPath(RM_OPERATION, storagePath);
             Files.delete(absolutePath);
 
             return CompletableFuture.completedFuture(null);
         }
-        catch (IOException e) {
+        catch (IOException | ETrac e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -340,7 +370,7 @@ public class LocalFileStorage extends CommonFileStorage {
     protected CompletionStage<Void> fsDeleteDir(String storagePath, IExecutionContext execContext) {
 
         try {
-            var absolutePath = resolvePath(storagePath);
+            var absolutePath = resolveAndCheckPath(RMDIR_OPERATION, storagePath);
 
             Files.walkFileTree(absolutePath, new SimpleFileVisitor<>() {
 
@@ -365,7 +395,7 @@ public class LocalFileStorage extends CommonFileStorage {
 
             return CompletableFuture.completedFuture(null);
         }
-        catch (IOException e) {
+        catch (IOException | ETrac e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -375,10 +405,13 @@ public class LocalFileStorage extends CommonFileStorage {
 
         try {
 
-            var absolutePath = resolvePath(storagePath);
+            var absolutePath = resolveAndCheckPath(READ_OPERATION, storagePath);
 
             @SuppressWarnings("resource")
-            var channel = AsynchronousFileChannel.open(absolutePath, Set.of(READ), ctx.eventLoopExecutor());
+            var channel = AsynchronousFileChannel.open(
+                    absolutePath,
+                    Set.of(READ, LinkOption.NOFOLLOW_LINKS),
+                    ctx.eventLoopExecutor());
             var read = new CompletableFuture<Integer>();
 
             @SuppressWarnings("resource")
@@ -393,7 +426,7 @@ public class LocalFileStorage extends CommonFileStorage {
             return read.handle((bytesRead, error) ->
                     fsReadChunkCallback(storagePath, size, channel, buffer, bytesRead, error));
         }
-        catch (IOException e) {
+        catch (IOException | ETrac e) {
             return CompletableFuture.failedFuture(new CompletionException(e));
         }
     }
@@ -439,7 +472,7 @@ public class LocalFileStorage extends CommonFileStorage {
 
         var absolutePath = resolvePath(storagePath);
 
-        return new LocalFileReader(storagePath, absolutePath, dataContext, errors);
+        return new LocalFileReader(rootPath, storagePath, absolutePath, dataContext, errors);
     }
 
     @Override
@@ -449,7 +482,7 @@ public class LocalFileStorage extends CommonFileStorage {
         var absolutePath = resolvePath(storagePath);
 
         return new LocalFileWriter(
-                storagePath, absolutePath, signal,
+                rootPath, storagePath, absolutePath, signal,
                 dataContext.eventLoopExecutor(),
                 errors);
     }
@@ -460,5 +493,64 @@ public class LocalFileStorage extends CommonFileStorage {
             return rootPath;
         else
             return rootPath.resolve(storagePath);
+    }
+
+    private Path resolveAndCheckPath(String operation, String storagePath) throws IOException {
+
+        var absolutePath = resolvePath(storagePath);
+        checkNoSymlinks(rootPath, absolutePath, operation, storagePath, errors);
+        return absolutePath;
+    }
+
+    static void checkNoSymlinks(
+            Path rootPath, Path absolutePath,
+            String operation, String storagePath,
+            StorageErrors errors) throws IOException {
+
+        var normalized = absolutePath.normalize();
+
+        if (!normalized.startsWith(rootPath))
+            throw errors.explicitError(operation, storagePath, STORAGE_PATH_OUTSIDE_ROOT);
+
+        if (Files.isSymbolicLink(rootPath) || hasSymlinkUnder(rootPath, normalized))
+            throw errors.explicitError(operation, storagePath, ACCESS_DENIED);
+
+        // Verify the deepest existing path inside rootPath canonically resolves under rootPath
+        var realRoot = rootPath.toRealPath();
+        var existing = normalized;
+
+        while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            if (existing.equals(rootPath))
+                break;
+            existing = existing.getParent();
+        }
+
+        if (existing != null && Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            var realExisting = existing.toRealPath();
+            if (!realExisting.startsWith(realRoot))
+                throw errors.explicitError(operation, storagePath, ACCESS_DENIED);
+        }
+    }
+
+    private static boolean hasSymlinkUnder(Path base, Path target) {
+
+        if (!target.startsWith(base))
+            return true;
+
+        var rel = base.relativize(target);
+        var current = base;
+
+        for (var part : rel) {
+
+            if (part.toString().isEmpty())
+                continue;
+
+            current = current.resolve(part);
+
+            if (Files.isSymbolicLink(current))
+                return true;
+        }
+
+        return false;
     }
 }

@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 
 import java.nio.channels.*;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Queue;
 import java.util.Set;
@@ -46,6 +47,7 @@ public class LocalFileWriter implements Flow.Subscriber<ArrowBuf> {
 
     private final Logger log = LoggerFactory.getLogger(getClass());
 
+    private final Path rootPath;
     private final String storagePath;
     private final Path absolutePath;
     private final CompletableFuture<Long> signal;
@@ -67,11 +69,13 @@ public class LocalFileWriter implements Flow.Subscriber<ArrowBuf> {
     private final boolean gotCancel;
 
     LocalFileWriter(
+            Path rootPath,
             String storagePath, Path absolutePath,
             CompletableFuture<Long> signal,
             OrderedEventExecutor executor,
             StorageErrors errors) {
 
+        this.rootPath = rootPath;
         this.storagePath = storagePath;
         this.absolutePath = absolutePath;
         this.signal = signal;
@@ -161,10 +165,15 @@ public class LocalFileWriter implements Flow.Subscriber<ArrowBuf> {
 
         try {
 
+            LocalFileStorage.checkNoSymlinks(rootPath, absolutePath, WRITE_OPERATION, storagePath, errors);
+
             // Open options will overwrite and truncate content if the file already exists
             // This is in line with bucket semantics
 
-            this.channel = AsynchronousFileChannel.open(absolutePath, Set.of(WRITE, CREATE, TRUNCATE_EXISTING), executor);
+            this.channel = AsynchronousFileChannel.open(
+                    absolutePath,
+                    Set.of(WRITE, CREATE, TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS),
+                    executor);
             this.writeHandler = new ChunkWriteHandler();
 
             log.info("File channel open for writing: [{}]", absolutePath);
@@ -400,12 +409,14 @@ public class LocalFileWriter implements Flow.Subscriber<ArrowBuf> {
                 releaseBuffer(chunk);
             }
 
-            channel.close();
+            if (channel != null) {
+                channel.close();
 
-            // Try to remove the partially written file
-            Files.deleteIfExists(absolutePath);
+                // Try to remove the partially written file
+                Files.deleteIfExists(absolutePath);
 
-            log.info("File channel closed: [{}]", absolutePath);
+                log.info("File channel closed: [{}]", absolutePath);
+            }
 
             signal.completeExceptionally(eWrapped);
         }
