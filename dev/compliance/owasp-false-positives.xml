@@ -251,6 +251,16 @@
         <cve>CVE-2026-41178</cve>
     </suppress>
 
+    <!-- CVE-2026-109461 (GHSA-xcx6-jx8p-x3h5) is in MSAL for Node.js (npm @azure/msal-node 5.0.0-beta.0 to 7.0.2, -->
+    <!-- patched in 7.1.0). OWASP matches it against the Java library com.microsoft.azure:msal4j via the generic -->
+    <!-- CPE microsoft:authentication_library because msal4j's 1.x version falls below 7.1.0. -->
+    <!-- https://github.com/advisories/GHSA-xcx6-jx8p-x3h5 -->
+
+    <suppress>
+        <packageUrl regex="true">^pkg:maven/com\.microsoft\.azure/msal4j@.*$</packageUrl>
+        <cve>CVE-2026-109461</cve>
+    </suppress>
+
 
     <!-- ================== -->
     <!-- Special exceptions -->
