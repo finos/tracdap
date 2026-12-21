@@ -17,15 +17,23 @@
 
 package org.finos.tracdap.common.exec.local;
 
+import org.finos.tracdap.common.exec.BatchVolumeType;
 import org.finos.tracdap.common.exec.ExecutorBasicTestSuite;
+import org.finos.tracdap.common.metadata.UuidFactory;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 
 
 public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
+
+    private LocalBatchExecutor localExecutor;
 
     @BeforeEach
     public void setupExecutor(@TempDir Path tempDir) {
@@ -33,7 +41,8 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         var executorProps = new Properties();
         executorProps.setProperty("venvPath", tempDir.normalize().toString());
 
-        executor = new LocalBatchExecutor(executorProps);
+        localExecutor = new LocalBatchExecutor(executorProps);
+        executor = localExecutor;
         executor.start();
     }
 
@@ -41,5 +50,46 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
     protected boolean targetIsWindows() {
 
         return System.getProperty("os.name", "unknown").toLowerCase().startsWith("win");
+    }
+
+    @Test
+    void deleteBatch_beforeSubmit() {
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = localExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        batchState = localExecutor.addVolume(jobKey, batchState, "config", BatchVolumeType.CONFIG_VOLUME);
+        batchState = localExecutor.addFile(
+                jobKey, batchState, "config", "sys_config.json",
+                "{}".getBytes(StandardCharsets.UTF_8));
+
+        Assertions.assertTrue(Files.exists(batchDir.resolve("config").resolve("sys_config.json")));
+
+        localExecutor.deleteBatch(jobKey, batchState);
+
+        Assertions.assertFalse(Files.exists(batchDir));
+    }
+
+    @Test
+    void deleteBatch_unknownProcessHandleAndIdempotent() {
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = localExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        batchState = localExecutor.addVolume(jobKey, batchState, "config", BatchVolumeType.CONFIG_VOLUME);
+        batchState = localExecutor.addFile(
+                jobKey, batchState, "config", "sys_config.json",
+                "{}".getBytes(StandardCharsets.UTF_8));
+
+        var detachedState = batchState.withPid(999_999L);
+
+        localExecutor.deleteBatch(jobKey, detachedState);
+        Assertions.assertFalse(Files.exists(batchDir));
+
+        // Second call when sandbox directory is already gone should be a no-op
+        localExecutor.deleteBatch(jobKey, detachedState);
+        Assertions.assertFalse(Files.exists(batchDir));
     }
 }

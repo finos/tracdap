@@ -304,33 +304,44 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
         var batchState = validState(state);
         var batchDir = Paths.get(batchState.getBatchDir());
-        var process = processMap.get(batchState.getPid());
+        var process = batchState.getPid() != 0L
+                ? processMap.get(batchState.getPid())
+                : null;
 
-        if (process == null)
-            throw new EUnexpected();  // TODO
+        if (process != null) {
 
-        if (process.isAlive()) {
-            log.warn("Process for job [{}] is not complete, it will be forcibly terminated", jobKey);
-            process.destroyForcibly();
+            if (process.isAlive()) {
+                log.warn("Process for job [{}] is not complete, it will be forcibly terminated", jobKey);
+                process.destroyForcibly();
+            }
+        }
+        else if (batchState.getPid() != 0L) {
+            log.warn("Process handle not found for job [{}] (pid [{}]), skipping termination", jobKey, batchState.getPid());
         }
 
         if (!batchPersist) {
 
-            log.info("Cleaning up sandbox directory [{}]...", batchDir);
+            if (Files.exists(batchDir, LinkOption.NOFOLLOW_LINKS)) {
 
-            try (var files = Files.walk(batchDir)) {
+                log.info("Cleaning up sandbox directory [{}]...", batchDir);
 
-                files.sorted(Comparator.reverseOrder()).forEach(f -> {
-                    try { Files.delete(f); }
-                    catch (IOException e) { throw new CompletionException(e); }
-                });
+                try (var files = Files.walk(batchDir)) {
+
+                    files.sorted(Comparator.reverseOrder()).forEach(f -> {
+                        try { Files.delete(f); }
+                        catch (IOException e) { throw new CompletionException(e); }
+                    });
+                }
+                catch (IOException e) {
+                    log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
+                }
+                catch (CompletionException e) {
+                    var cause = e.getCause();
+                    log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, cause.getMessage(), cause);
+                }
             }
-            catch (IOException e) {
-                log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
-            }
-            catch (CompletionException e) {
-                var cause = e.getCause();
-                log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, cause.getMessage(), cause);
+            else {
+                log.debug("Sandbox directory [{}] does not exist, skipping cleanup", batchDir);
             }
         }
         else {
@@ -338,8 +349,10 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             log.info("Sandbox directory [{}] will be retained", batchDir);
         }
 
-        processMap.remove(batchState.getPid());
-        completionLog.remove(batchState.getPid());
+        if (batchState.getPid() != 0L) {
+            processMap.remove(batchState.getPid());
+            completionLog.remove(batchState.getPid());
+        }
     }
 
     @Override public BatchStatus
