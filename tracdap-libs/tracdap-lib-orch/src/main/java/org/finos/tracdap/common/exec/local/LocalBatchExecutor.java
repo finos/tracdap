@@ -725,6 +725,11 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                 @Override
                 public FileVisitResult visitFileFailed(Path file, IOException exc) {
                     log.warn("Failed to visit sandbox entry [{}]: {}", file, exc.getMessage(), exc);
+                    try {
+                        Files.deleteIfExists(file);
+                    }
+                    catch (IOException ignored) {
+                    }
                     return FileVisitResult.CONTINUE;
                 }
 
