@@ -823,6 +823,37 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         }
     }
 
+    @Test
+    void submitBatch_rejectsVolumeRootLoggingRedirect() throws Exception {
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = localExecutor.createBatch(jobKey);
+
+        try {
+            batchState = localExecutor.addVolume(jobKey, batchState, "log", BatchVolumeType.OUTPUT_VOLUME);
+            var finalState = batchState;
+
+            for (var rootArg : List.of("", ".")) {
+                var stdOutConfig = BatchConfig.forCommand(LaunchCmd.custom("true"), List.of());
+                stdOutConfig.addLoggingRedirect(
+                        LaunchArg.path("log", rootArg),
+                        LaunchArg.path("log", "stderr.log"));
+                Assertions.assertThrows(EExecutorValidation.class, () ->
+                        localExecutor.submitBatch(jobKey, finalState, stdOutConfig));
+
+                var stdErrConfig = BatchConfig.forCommand(LaunchCmd.custom("true"), List.of());
+                stdErrConfig.addLoggingRedirect(
+                        LaunchArg.path("log", "stdout.log"),
+                        LaunchArg.path("log", rootArg));
+                Assertions.assertThrows(EExecutorValidation.class, () ->
+                        localExecutor.submitBatch(jobKey, finalState, stdErrConfig));
+            }
+        }
+        finally {
+            localExecutor.deleteBatch(jobKey, batchState);
+        }
+    }
+
     private void awaitFile(Path file, long timeoutMs) throws InterruptedException {
 
         var deadline = System.currentTimeMillis() + timeoutMs;
