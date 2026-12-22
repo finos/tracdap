@@ -254,6 +254,8 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
             baseAllowedUpper.add(key.toUpperCase(Locale.ROOT));
 
         var hostEntry = System.getenv().entrySet().stream()
+                .filter(e -> e.getKey().matches("[A-Za-z_][A-Za-z0-9_]*"))
+                .filter(e -> e.getValue().chars().allMatch(c -> c >= 0x20 && c <= 0x7e))
                 .filter(e -> targetIsWindows()
                         ? !baseAllowedUpper.contains(e.getKey().toUpperCase(Locale.ROOT))
                         : !baseAllowed.contains(e.getKey()))
@@ -262,12 +264,13 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
 
         var passKey = hostEntry.get().getKey();
         var passVal = hostEntry.get().getValue();
+        var configuredKey = targetIsWindows() ? passKey.toLowerCase(Locale.ROOT) : passKey;
 
         var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
         var executorProps = new Properties();
         executorProps.setProperty(LocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
         executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
-        executorProps.setProperty(LocalBatchExecutor.CONFIG_ENV_PASS_THROUGH, "  " + passKey + " , UNSET_VAR_EXAMPLE  ");
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_ENV_PASS_THROUGH, "  " + configuredKey + " , UNSET_VAR_EXAMPLE  ");
 
         var passExecutor = new LocalBatchExecutor(executorProps);
         passExecutor.start();
