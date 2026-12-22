@@ -234,6 +234,101 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
     }
 
     @Test
+    void submitBatch_envPassThroughAllowsConfiguredVar(@TempDir Path tempDir) throws Exception {
+
+        var baseAllowed = new HashSet<>(Set.of(
+                "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+                "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+                "http_proxy", "https_proxy", "no_proxy",
+                "VIRTUAL_ENV"));
+        if (targetIsWindows()) {
+            baseAllowed.addAll(Set.of(
+                    "SYSTEMROOT", "WINDIR", "TEMP", "TMP",
+                    "PATHEXT", "COMSPEC", "LOCALAPPDATA", "USERPROFILE",
+                    "PROMPT"));
+        }
+
+        var baseAllowedUpper = new HashSet<String>();
+        for (var key : baseAllowed)
+            baseAllowedUpper.add(key.toUpperCase(Locale.ROOT));
+
+        var hostEntry = System.getenv().entrySet().stream()
+                .filter(e -> targetIsWindows()
+                        ? !baseAllowedUpper.contains(e.getKey().toUpperCase(Locale.ROOT))
+                        : !baseAllowed.contains(e.getKey()))
+                .findFirst();
+        Assumptions.assumeTrue(hostEntry.isPresent(), "No non-allowlisted host env var available");
+
+        var passKey = hostEntry.get().getKey();
+        var passVal = hostEntry.get().getValue();
+
+        var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
+        var executorProps = new Properties();
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_ENV_PASS_THROUGH, "  " + passKey + " , UNSET_VAR_EXAMPLE  ");
+
+        var passExecutor = new LocalBatchExecutor(executorProps);
+        passExecutor.start();
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = passExecutor.createBatch(jobKey);
+
+        try {
+            batchState = passExecutor.addVolume(jobKey, batchState, "log", BatchVolumeType.OUTPUT_VOLUME);
+
+            var batchConfig = targetIsWindows()
+                    ? BatchConfig.forCommand(LaunchCmd.custom("cmd"), List.of(LaunchArg.string("/C"), LaunchArg.string("set")))
+                    : BatchConfig.forCommand(LaunchCmd.custom("env"), List.of());
+            batchConfig.addLoggingRedirect(
+                    LaunchArg.path("log", "stdout.log"),
+                    LaunchArg.path("log", "stderr.log"));
+
+            batchState = passExecutor.submitBatch(jobKey, batchState, batchConfig);
+            awaitCompletion(passExecutor, jobKey, batchState, 5000);
+
+            Assertions.assertEquals(BatchStatusCode.SUCCEEDED,
+                    passExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
+
+            var stdout = new String(
+                    passExecutor.getOutputFile(jobKey, batchState, "log", "stdout.log"),
+                    StandardCharsets.UTF_8);
+
+            var childEnv = new HashMap<String, String>();
+            for (var line : stdout.split("\\R")) {
+                var sep = line.indexOf('=');
+                if (sep > 0)
+                    childEnv.put(line.substring(0, sep), line.substring(sep + 1));
+            }
+
+            if (targetIsWindows()) {
+                var expectedUpper = new HashSet<>(baseAllowedUpper);
+                expectedUpper.add(passKey.toUpperCase(Locale.ROOT));
+                var matchedVal = childEnv.entrySet().stream()
+                        .filter(e -> e.getKey().equalsIgnoreCase(passKey))
+                        .map(java.util.Map.Entry::getValue)
+                        .findFirst();
+                Assertions.assertEquals(passVal, matchedVal.orElse(null));
+                for (var key : childEnv.keySet()) {
+                    Assertions.assertTrue(expectedUpper.contains(key.toUpperCase(Locale.ROOT)),
+                            "Unexpected env var leaked to child: " + key);
+                }
+            }
+            else {
+                Assertions.assertEquals(passVal, childEnv.get(passKey));
+                for (var key : childEnv.keySet()) {
+                    Assertions.assertTrue(baseAllowed.contains(key) || passKey.equals(key),
+                            "Unexpected env var leaked to child: " + key);
+                }
+            }
+        }
+        finally {
+            passExecutor.deleteBatch(jobKey, batchState);
+        }
+    }
+
+    @Test
     void submitBatch_blankLaunchPrefixTreatedAsUnset(@TempDir Path tempDir) throws Exception {
 
         var batchRoot = Files.createDirectory(tempDir.resolve("batches"));

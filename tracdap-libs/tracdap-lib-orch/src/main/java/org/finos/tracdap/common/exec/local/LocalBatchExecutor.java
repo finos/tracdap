@@ -54,6 +54,13 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
      */
     public static final String CONFIG_LAUNCH_PREFIX = "launchPrefix";
 
+    /**
+     * Optional whitespace- or comma-separated list of additional environment variable names
+     * copied from the orchestrator environment into the batch process when set.
+     * Blank or unset values pass no additional variables.
+     */
+    public static final String CONFIG_ENV_PASS_THROUGH = "envPassThrough";
+
     public static final String PROCESS_USERNAME_PROPERTY = "user.name";
 
     private static final String JOB_DIR_TEMPLATE = "tracdap_%s_";
@@ -103,6 +110,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     private final Path batchRootDir;
     private final boolean batchPersist;
     private final List<String> launchPrefix;
+    private final Set<String> envPassThrough;
     private final String batchUser;
 
     private final Map<Long, Process> processMap = new HashMap<>();
@@ -114,6 +122,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         this.batchRootDir = prepareBatchRootDir(properties);
         this.batchPersist = prepareBatchPersist(properties);
         this.launchPrefix = prepareLaunchPrefix(properties);
+        this.envPassThrough = prepareEnvPassThrough(properties);
         this.batchUser = lookupBatchUser();
     }
 
@@ -632,6 +641,22 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         return List.of(rawPrefix.strip().split("\\s+"));
     }
 
+    private Set<String> prepareEnvPassThrough(Properties properties) {
+
+        var raw = properties.getProperty(CONFIG_ENV_PASS_THROUGH);
+
+        if (raw == null || raw.isBlank())
+            return Set.of();
+
+        var result = new LinkedHashSet<String>();
+        for (var token : raw.strip().split("[\\s,]+")) {
+            if (!token.isEmpty()) {
+                result.add(IS_WINDOWS ? token.toUpperCase(Locale.ROOT) : token);
+            }
+        }
+        return Collections.unmodifiableSet(result);
+    }
+
     private Map<String, String> filterEnvironment(Map<String, String> source) {
 
         var filtered = new LinkedHashMap<String, String>();
@@ -649,10 +674,12 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
         if (IS_WINDOWS) {
             var upper = key.toUpperCase(Locale.ROOT);
-            return POSIX_ENV_ALLOWLIST_UPPER.contains(upper) || WINDOWS_ENV_ALLOWLIST_UPPER.contains(upper);
+            return POSIX_ENV_ALLOWLIST_UPPER.contains(upper)
+                    || WINDOWS_ENV_ALLOWLIST_UPPER.contains(upper)
+                    || envPassThrough.contains(upper);
         }
 
-        return POSIX_ENV_ALLOWLIST.contains(key);
+        return POSIX_ENV_ALLOWLIST.contains(key) || envPassThrough.contains(key);
     }
 
     private String volumePermissions(BatchVolumeType volumeType) {
