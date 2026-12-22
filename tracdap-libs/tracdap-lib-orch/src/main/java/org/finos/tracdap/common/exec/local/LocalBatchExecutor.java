@@ -33,6 +33,7 @@ import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.*;
@@ -272,6 +273,15 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
             var batchDir = Path.of(batchState.getBatchDir());
             var volumeDir = batchDir.resolve(volumeName);
+
+            if (Files.isSymbolicLink(volumeDir) || !Files.isDirectory(volumeDir, LinkOption.NOFOLLOW_LINKS)) {
+                var errorMsg = String.format(
+                        "Job [%s] volume path is not a regular directory: [%s]",
+                        jobKey, volumeName);
+                log.error(errorMsg);
+                throw new EExecutorAccess(errorMsg);
+            }
+
             var filePath = resolveVolumePath(volumeDir, fileName, false);
 
             if (filePath == null) {
@@ -282,8 +292,25 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                 throw new EExecutorValidation(errorMsg);
             }
 
+            var normalizedVolume = volumeDir.toAbsolutePath().normalize();
+            var parentDir = filePath.getParent();
+            if (parentDir != null && !parentDir.equals(normalizedVolume)) {
+                var current = normalizedVolume;
+                for (var component : normalizedVolume.relativize(parentDir)) {
+                    current = current.resolve(component);
+                    if (Files.isSymbolicLink(current)) {
+                        var errorMsg = String.format(
+                                "Job [%s] file path traverses symbolic link in volume [%s]: [%s]",
+                                jobKey, volumeName, fileName);
+                        log.error(errorMsg);
+                        throw new EExecutorAccess(errorMsg);
+                    }
+                }
+            }
+
             if (isPosixFileStore(volumeDir)) {
-                var attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(PERMS_CONFIG_FILE));
+                var targetPerms = PosixFilePermissions.fromString(PERMS_CONFIG_FILE);
+                var attrs = PosixFilePermissions.asFileAttribute(targetPerms);
                 var options = Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
                 try (var channel = Files.newByteChannel(filePath, options, attrs)) {
                     var buffer = ByteBuffer.wrap(fileContent);
@@ -291,7 +318,10 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                         channel.write(buffer);
                     }
                 }
-                setPosixPermissions(filePath, PERMS_CONFIG_FILE);
+                var writtenAttrs = Files.readAttributes(filePath, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (!writtenAttrs.isSymbolicLink() && !writtenAttrs.permissions().equals(targetPerms)) {
+                    setPosixPermissions(filePath, PERMS_CONFIG_FILE);
+                }
             }
             else {
                 Files.write(filePath, fileContent, StandardOpenOption.CREATE_NEW);
@@ -713,6 +743,9 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         if (!isPosixFileStore(batchDir))
             return;
 
+        if (Files.isSymbolicLink(batchDir) || !Files.isDirectory(batchDir, LinkOption.NOFOLLOW_LINKS))
+            return;
+
         try {
             setPosixPermissions(batchDir, PERMS_OUTPUT_VOLUME);
         }
@@ -739,6 +772,8 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
     private void deleteDirectoryTree(Path batchDir) {
 
+        boolean usedSecureStream = false;
+
         try {
             if (Files.isSymbolicLink(batchDir) || !Files.isDirectory(batchDir, LinkOption.NOFOLLOW_LINKS)) {
                 Files.deleteIfExists(batchDir);
@@ -747,14 +782,23 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
             try (var stream = Files.newDirectoryStream(batchDir)) {
                 if (stream instanceof SecureDirectoryStream) {
+                    usedSecureStream = true;
                     deleteSecureTree((SecureDirectoryStream<Path>) stream, batchDir);
-                    Files.deleteIfExists(batchDir);
-                    return;
                 }
             }
         }
         catch (IOException e) {
             log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
+        }
+
+        if (usedSecureStream) {
+            try {
+                Files.deleteIfExists(batchDir);
+            }
+            catch (IOException e) {
+                log.warn("Failed to delete sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
+            }
+            return;
         }
 
         deleteDirectoryWalkTree(batchDir);
@@ -905,7 +949,13 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
     private Path resolveVolumePath(Path volumeDir, String pathArg, boolean allowVolumeRoot) {
 
-        if (pathArg == null || pathArg.isBlank())
+        if (pathArg == null)
+            return null;
+
+        if (allowVolumeRoot && pathArg.isEmpty())
+            return volumeDir.toAbsolutePath().normalize();
+
+        if (pathArg.isBlank())
             return null;
 
         final Path relativeName;

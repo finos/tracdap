@@ -666,6 +666,96 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         }
     }
 
+    @Test
+    void addFile_rejectsIntermediateSymlink(@TempDir Path tempDir) throws Exception {
+
+        Assumptions.assumeFalse(targetIsWindows());
+
+        var externalDir = Files.createDirectory(tempDir.resolve("external"));
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = localExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        try {
+            batchState = localExecutor.addVolume(jobKey, batchState, "scratch", BatchVolumeType.SCRATCH_VOLUME);
+            Files.createSymbolicLink(batchDir.resolve("scratch").resolve("sublink"), externalDir);
+            var finalState = batchState;
+
+            Assertions.assertThrows(EExecutorAccess.class, () ->
+                    localExecutor.addFile(
+                            jobKey, finalState, "scratch", "sublink/pwn.txt",
+                            "bad".getBytes(StandardCharsets.UTF_8)));
+            Assertions.assertFalse(Files.exists(externalDir.resolve("pwn.txt")));
+        }
+        finally {
+            localExecutor.deleteBatch(jobKey, batchState);
+        }
+    }
+
+    @Test
+    void decodeLaunchArg_allowsEmptyPathForVolumeRoot() throws Exception {
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = localExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        try {
+            batchState = localExecutor.addVolume(jobKey, batchState, "scratch", BatchVolumeType.SCRATCH_VOLUME);
+            batchState = localExecutor.addVolume(jobKey, batchState, "log", BatchVolumeType.OUTPUT_VOLUME);
+
+            var batchConfig = targetIsWindows()
+                    ? BatchConfig.forCommand(
+                            LaunchCmd.custom("cmd"),
+                            List.of(LaunchArg.string("/C"), LaunchArg.string("echo"), LaunchArg.path("scratch", "")))
+                    : BatchConfig.forCommand(
+                            LaunchCmd.custom("echo"),
+                            List.of(LaunchArg.path("scratch", "")));
+            batchConfig.addLoggingRedirect(
+                    LaunchArg.path("log", "stdout.log"),
+                    LaunchArg.path("log", "stderr.log"));
+
+            batchState = localExecutor.submitBatch(jobKey, batchState, batchConfig);
+            awaitCompletion(jobKey, batchState, 5000);
+
+            Assertions.assertEquals(BatchStatusCode.SUCCEEDED,
+                    localExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
+
+            var stdout = new String(
+                    localExecutor.getOutputFile(jobKey, batchState, "log", "stdout.log"),
+                    StandardCharsets.UTF_8).trim();
+            var expected = batchDir.resolve("scratch").toAbsolutePath().normalize().toString();
+            Assertions.assertEquals(expected, stdout);
+        }
+        finally {
+            localExecutor.deleteBatch(jobKey, batchState);
+        }
+    }
+
+    @Test
+    void deleteBatch_doesNotFollowSymlinkBatchDir(@TempDir Path tempDir) throws Exception {
+
+        Assumptions.assumeFalse(targetIsWindows());
+
+        var externalTarget = Files.createDirectory(tempDir.resolve("external-target"));
+        Files.setPosixFilePermissions(externalTarget, PosixFilePermissions.fromString("rwxr-x---"));
+        var keepFile = Files.writeString(externalTarget.resolve("keep.txt"), "keep", StandardCharsets.UTF_8);
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = localExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        Files.delete(batchDir);
+        Files.createSymbolicLink(batchDir, externalTarget);
+
+        localExecutor.deleteBatch(jobKey, batchState);
+
+        Assertions.assertFalse(Files.exists(batchDir, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        Assertions.assertTrue(Files.exists(externalTarget));
+        Assertions.assertTrue(Files.exists(keepFile));
+        Assertions.assertEquals("rwxr-x---",
+                PosixFilePermissions.toString(Files.getPosixFilePermissions(externalTarget)));
+    }
+
     private void awaitCompletion(String jobKey, LocalBatchState state, long timeoutMs) throws InterruptedException {
         awaitCompletion(localExecutor, jobKey, state, timeoutMs);
     }
