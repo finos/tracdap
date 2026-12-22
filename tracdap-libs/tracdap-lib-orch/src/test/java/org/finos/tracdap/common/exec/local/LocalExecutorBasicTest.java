@@ -18,6 +18,8 @@
 package org.finos.tracdap.common.exec.local;
 
 import org.finos.tracdap.common.exception.EExecutorAccess;
+import org.finos.tracdap.common.exception.EExecutorFailure;
+import org.finos.tracdap.common.exception.EExecutorValidation;
 import org.finos.tracdap.common.exec.BatchConfig;
 import org.finos.tracdap.common.exec.BatchStatusCode;
 import org.finos.tracdap.common.exec.BatchVolumeType;
@@ -36,7 +38,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -137,15 +141,20 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
     @Test
     void submitBatch_stripsNonAllowlistedEnvironment() throws Exception {
 
-        Assumptions.assumeFalse(targetIsWindows());
-
         var jobKey = UuidFactory.DEFAULT.allocate().toString();
         var batchState = localExecutor.createBatch(jobKey);
 
         try {
             batchState = localExecutor.addVolume(jobKey, batchState, "log", BatchVolumeType.OUTPUT_VOLUME);
 
-            var batchConfig = BatchConfig.forCommand(LaunchCmd.custom("env"), List.of());
+            BatchConfig batchConfig;
+            if (targetIsWindows()) {
+                batchConfig = BatchConfig.forCommand(
+                        LaunchCmd.custom("cmd"), List.of(LaunchArg.string("/C"), LaunchArg.string("set")));
+            }
+            else {
+                batchConfig = BatchConfig.forCommand(LaunchCmd.custom("env"), List.of());
+            }
             batchConfig.addLoggingRedirect(
                     LaunchArg.path("log", "stdout.log"),
                     LaunchArg.path("log", "stderr.log"));
@@ -153,6 +162,9 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
 
             batchState = localExecutor.submitBatch(jobKey, batchState, batchConfig);
             awaitCompletion(jobKey, batchState, 5000);
+
+            Assertions.assertEquals(BatchStatusCode.SUCCEEDED,
+                    localExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
 
             var stdout = new String(
                     localExecutor.getOutputFile(jobKey, batchState, "log", "stdout.log"),
@@ -165,31 +177,98 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
                     childEnv.put(line.substring(0, sep), line.substring(sep + 1));
             }
 
-            var allowed = Set.of(
+            var allowed = new HashSet<>(Set.of(
                     "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
                     "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
                     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
                     "http_proxy", "https_proxy", "no_proxy",
-                    "VIRTUAL_ENV", "TRAC_TEST_EXTRA");
+                    "VIRTUAL_ENV", "TRAC_TEST_EXTRA"));
 
-            Assertions.assertTrue(childEnv.containsKey("VIRTUAL_ENV"), "VIRTUAL_ENV must be set");
-            Assertions.assertEquals("expected", childEnv.get("TRAC_TEST_EXTRA"));
+            if (targetIsWindows()) {
+                allowed.addAll(Set.of(
+                        "SYSTEMROOT", "WINDIR", "TEMP", "TMP",
+                        "PATHEXT", "COMSPEC", "LOCALAPPDATA", "USERPROFILE",
+                        "PROMPT")); // cmd.exe synthesizes PROMPT itself when unset
+                var allowedUpper = new HashSet<String>();
+                for (var key : allowed)
+                    allowedUpper.add(key.toUpperCase(Locale.ROOT));
 
-            if (System.getenv("PATH") != null)
-                Assertions.assertTrue(childEnv.containsKey("PATH"), "PATH must pass through");
+                Assertions.assertTrue(childEnv.keySet().stream().anyMatch(k -> k.equalsIgnoreCase("VIRTUAL_ENV")),
+                        "VIRTUAL_ENV must be set");
+                Assertions.assertEquals("expected", childEnv.get("TRAC_TEST_EXTRA"));
 
-            for (var key : childEnv.keySet()) {
-                Assertions.assertTrue(allowed.contains(key), "Unexpected env var leaked to child: " + key);
+                for (var key : childEnv.keySet()) {
+                    Assertions.assertTrue(allowedUpper.contains(key.toUpperCase(Locale.ROOT)),
+                            "Unexpected env var leaked to child: " + key);
+                }
+
+                var nonAllowlistedHostKey = System.getenv().keySet().stream()
+                        .filter(k -> !allowedUpper.contains(k.toUpperCase(Locale.ROOT)))
+                        .findFirst();
+                nonAllowlistedHostKey.ifPresent(key ->
+                        Assertions.assertFalse(
+                                childEnv.keySet().stream().anyMatch(k -> k.equalsIgnoreCase(key)),
+                                "Host env var should be stripped: " + key));
             }
+            else {
+                Assertions.assertTrue(childEnv.containsKey("VIRTUAL_ENV"), "VIRTUAL_ENV must be set");
+                Assertions.assertEquals("expected", childEnv.get("TRAC_TEST_EXTRA"));
 
-            var nonAllowlistedHostKey = System.getenv().keySet().stream()
-                    .filter(k -> !allowed.contains(k))
-                    .findFirst();
-            nonAllowlistedHostKey.ifPresent(key ->
-                    Assertions.assertFalse(childEnv.containsKey(key), "Host env var should be stripped: " + key));
+                if (System.getenv("PATH") != null)
+                    Assertions.assertTrue(childEnv.containsKey("PATH"), "PATH must pass through");
+
+                for (var key : childEnv.keySet()) {
+                    Assertions.assertTrue(allowed.contains(key), "Unexpected env var leaked to child: " + key);
+                }
+
+                var nonAllowlistedHostKey = System.getenv().keySet().stream()
+                        .filter(k -> !allowed.contains(k))
+                        .findFirst();
+                nonAllowlistedHostKey.ifPresent(key ->
+                        Assertions.assertFalse(childEnv.containsKey(key), "Host env var should be stripped: " + key));
+            }
         }
         finally {
             localExecutor.deleteBatch(jobKey, batchState);
+        }
+    }
+
+    @Test
+    void submitBatch_blankLaunchPrefixTreatedAsUnset(@TempDir Path tempDir) throws Exception {
+
+        var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
+        var executorProps = new Properties();
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_LAUNCH_PREFIX, "   \t  ");
+
+        var blankPrefixExecutor = new LocalBatchExecutor(executorProps);
+        blankPrefixExecutor.start();
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = blankPrefixExecutor.createBatch(jobKey);
+
+        try {
+            batchState = blankPrefixExecutor.addVolume(jobKey, batchState, "log", BatchVolumeType.OUTPUT_VOLUME);
+
+            var batchConfig = targetIsWindows()
+                    ? BatchConfig.forCommand(LaunchCmd.custom("cmd"), List.of(LaunchArg.string("/C"), LaunchArg.string("echo ok")))
+                    : BatchConfig.forCommand(LaunchCmd.custom("echo"), List.of(LaunchArg.string("ok")));
+            batchConfig.addLoggingRedirect(
+                    LaunchArg.path("log", "stdout.log"),
+                    LaunchArg.path("log", "stderr.log"));
+
+            batchState = blankPrefixExecutor.submitBatch(jobKey, batchState, batchConfig);
+            awaitCompletion(blankPrefixExecutor, jobKey, batchState, 5000);
+
+            Assertions.assertEquals(BatchStatusCode.SUCCEEDED,
+                    blankPrefixExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
+            Assertions.assertEquals("ok",
+                    new String(blankPrefixExecutor.getOutputFile(jobKey, batchState, "log", "stdout.log"),
+                            StandardCharsets.UTF_8).trim());
+        }
+        finally {
+            blankPrefixExecutor.deleteBatch(jobKey, batchState);
         }
     }
 
@@ -201,6 +280,7 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
         var markerFile = tempDir.resolve("prefix-marker.txt");
         var wrapperScript = tempDir.resolve("prefix-wrapper.sh");
+        Assumptions.assumeFalse(wrapperScript.toString().matches(".*\\s.*"));
 
         Files.writeString(wrapperScript,
                 "#!/bin/sh\n" +
@@ -279,7 +359,65 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
     }
 
     @Test
-    void outputFile_rejectsSymlinksAndTraversal(@TempDir Path tempDir) throws Exception {
+    void outputFile_rejectsTraversalAbsoluteDirectoryAndMissing() throws Exception {
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = localExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        try {
+            batchState = localExecutor.addVolume(jobKey, batchState, "config", BatchVolumeType.CONFIG_VOLUME);
+            batchState = localExecutor.addFile(
+                    jobKey, batchState, "config", "sys_config.json",
+                    "{}".getBytes(StandardCharsets.UTF_8));
+            var stateBeforeEscape = batchState;
+            Assertions.assertThrows(EExecutorValidation.class, () ->
+                    localExecutor.addFile(
+                            jobKey, stateBeforeEscape, "config", "../escape.txt",
+                            "bad".getBytes(StandardCharsets.UTF_8)));
+
+            batchState = localExecutor.addVolume(jobKey, batchState, "outputs", BatchVolumeType.OUTPUT_VOLUME);
+
+            var outputsDir = batchDir.resolve("outputs");
+            var nestedDir = Files.createDirectory(outputsDir.resolve("subdir"));
+            var nestedFile = Files.writeString(nestedDir.resolve("nested.txt"), "hello", StandardCharsets.UTF_8);
+
+            var batchConfig = targetIsWindows()
+                    ? BatchConfig.forCommand(LaunchCmd.custom("cmd"), List.of(LaunchArg.string("/C"), LaunchArg.string("echo ok")))
+                    : BatchConfig.forCommand(LaunchCmd.custom("true"), List.of());
+            batchState = localExecutor.submitBatch(jobKey, batchState, batchConfig);
+            awaitCompletion(jobKey, batchState, 5000);
+            var finalState = batchState;
+
+            Assertions.assertTrue(localExecutor.hasOutputFile(jobKey, finalState, "outputs", "subdir/nested.txt"));
+            Assertions.assertEquals("hello",
+                    new String(localExecutor.getOutputFile(jobKey, finalState, "outputs", "subdir/nested.txt"),
+                            StandardCharsets.UTF_8));
+
+            for (var unsafePath : List.of(
+                    "../config/sys_config.json",
+                    "../outputs/subdir/nested.txt",
+                    nestedFile.toAbsolutePath().toString(),
+                    ".",
+                    "subdir")) {
+                Assertions.assertFalse(localExecutor.hasOutputFile(jobKey, finalState, "outputs", unsafePath),
+                        "Expected hasOutputFile=false for: " + unsafePath);
+                Assertions.assertThrows(EExecutorAccess.class, () ->
+                        localExecutor.getOutputFile(jobKey, finalState, "outputs", unsafePath),
+                        "Expected EExecutorAccess for: " + unsafePath);
+            }
+
+            Assertions.assertFalse(localExecutor.hasOutputFile(jobKey, finalState, "outputs", "does_not_exist.txt"));
+            Assertions.assertThrows(EExecutorFailure.class, () ->
+                    localExecutor.getOutputFile(jobKey, finalState, "outputs", "does_not_exist.txt"));
+        }
+        finally {
+            localExecutor.deleteBatch(jobKey, batchState);
+        }
+    }
+
+    @Test
+    void outputFile_rejectsSymlinks(@TempDir Path tempDir) throws Exception {
 
         Assumptions.assumeFalse(targetIsWindows());
 
@@ -292,32 +430,32 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         var batchDir = Path.of(batchState.getBatchDir());
 
         try {
-            batchState = localExecutor.addVolume(jobKey, batchState, "config", BatchVolumeType.CONFIG_VOLUME);
-            batchState = localExecutor.addFile(
-                    jobKey, batchState, "config", "sys_config.json",
-                    "{}".getBytes(StandardCharsets.UTF_8));
             batchState = localExecutor.addVolume(jobKey, batchState, "outputs", BatchVolumeType.OUTPUT_VOLUME);
 
             var outputsDir = batchDir.resolve("outputs");
+            var realFile = Files.writeString(outputsDir.resolve("real.txt"), "real", StandardCharsets.UTF_8);
             Files.createSymbolicLink(outputsDir.resolve("link.txt"), externalSecret);
             Files.createSymbolicLink(outputsDir.resolve("linkdir"), externalDir);
+            Files.createSymbolicLink(outputsDir.resolve("dangling.txt"), externalDir.resolve("missing.txt"));
+            Files.createSymbolicLink(outputsDir.resolve("intra.txt"), realFile);
 
             var batchConfig = BatchConfig.forCommand(LaunchCmd.custom("true"), List.of());
             batchState = localExecutor.submitBatch(jobKey, batchState, batchConfig);
             awaitCompletion(jobKey, batchState, 5000);
             var finalState = batchState;
 
-            Assertions.assertFalse(localExecutor.hasOutputFile(jobKey, finalState, "outputs", "link.txt"));
-            Assertions.assertThrows(EExecutorAccess.class, () ->
-                    localExecutor.getOutputFile(jobKey, finalState, "outputs", "link.txt"));
-
-            Assertions.assertFalse(localExecutor.hasOutputFile(jobKey, finalState, "outputs", "linkdir/secret.txt"));
-            Assertions.assertThrows(EExecutorAccess.class, () ->
-                    localExecutor.getOutputFile(jobKey, finalState, "outputs", "linkdir/secret.txt"));
-
-            Assertions.assertFalse(localExecutor.hasOutputFile(jobKey, finalState, "outputs", "../config/sys_config.json"));
-            Assertions.assertThrows(EExecutorAccess.class, () ->
-                    localExecutor.getOutputFile(jobKey, finalState, "outputs", "../config/sys_config.json"));
+            for (var linkPath : List.of(
+                    "link.txt",
+                    "linkdir/secret.txt",
+                    "dangling.txt",
+                    "intra.txt",
+                    "linkdir/../real.txt")) {
+                Assertions.assertFalse(localExecutor.hasOutputFile(jobKey, finalState, "outputs", linkPath),
+                        "Expected hasOutputFile=false for symlink path: " + linkPath);
+                Assertions.assertThrows(EExecutorAccess.class, () ->
+                        localExecutor.getOutputFile(jobKey, finalState, "outputs", linkPath),
+                        "Expected EExecutorAccess for symlink path: " + linkPath);
+            }
         }
         finally {
             localExecutor.deleteBatch(jobKey, batchState);
@@ -325,18 +463,19 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
     }
 
     @Test
-    void deleteBatch_stdinEofShutdownAndPerEntryErrorTolerance() throws Exception {
+    void deleteBatch_stdinEofShutdown(@TempDir Path tempDir) throws Exception {
 
         Assumptions.assumeFalse(targetIsWindows());
 
-        // 1. Stdin-EOF shutdown: child exits cleanly when stdin closes
+        var markerFile = tempDir.resolve("eof-marker.txt");
         var jobKey = UuidFactory.DEFAULT.allocate().toString();
         var batchState = localExecutor.createBatch(jobKey);
         var batchDir = Path.of(batchState.getBatchDir());
 
         var batchConfig = BatchConfig.forCommand(
                 LaunchCmd.custom("/bin/sh"),
-                List.of(LaunchArg.string("-c"), LaunchArg.string("cat >/dev/null")));
+                List.of(LaunchArg.string("-c"),
+                        LaunchArg.string("trap '' TERM; cat >/dev/null; printf 'eof-clean' > '" + markerFile.toAbsolutePath() + "'")));
 
         batchState = localExecutor.submitBatch(jobKey, batchState, batchConfig);
         Assertions.assertEquals(BatchStatusCode.RUNNING,
@@ -344,31 +483,87 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
 
         localExecutor.deleteBatch(jobKey, batchState);
         Assertions.assertFalse(Files.exists(batchDir));
+        Assertions.assertEquals("eof-clean", Files.readString(markerFile, StandardCharsets.UTF_8));
+    }
 
-        // 2. Per-entry cleanup error tolerance: locked subdir does not abort deleting siblings
+    @Test
+    void deleteBatch_launchPrefixStdinEofShutdown(@TempDir Path tempDir) throws Exception {
+
+        Assumptions.assumeFalse(targetIsWindows());
+
+        var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
+        var markerFile = tempDir.resolve("prefix-eof-marker.txt");
+        var wrapperScript = tempDir.resolve("exec-wrapper.sh");
+        Assumptions.assumeFalse(wrapperScript.toString().matches(".*\\s.*"));
+
+        Files.writeString(wrapperScript, "#!/bin/sh\nexec \"$@\"\n", StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(wrapperScript, PosixFilePermissions.fromString("rwxr-xr-x"));
+
+        var executorProps = new Properties();
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
+        executorProps.setProperty(LocalBatchExecutor.CONFIG_LAUNCH_PREFIX, wrapperScript.toString());
+
+        var prefixedExecutor = new LocalBatchExecutor(executorProps);
+        prefixedExecutor.start();
+
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = prefixedExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        var batchConfig = BatchConfig.forCommand(
+                LaunchCmd.custom("/bin/sh"),
+                List.of(LaunchArg.string("-c"),
+                        LaunchArg.string("trap '' TERM; cat >/dev/null; printf 'eof-clean' > '" + markerFile.toAbsolutePath() + "'")));
+
+        batchState = prefixedExecutor.submitBatch(jobKey, batchState, batchConfig);
+        Assertions.assertEquals(BatchStatusCode.RUNNING,
+                prefixedExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
+
+        prefixedExecutor.deleteBatch(jobKey, batchState);
+        Assertions.assertFalse(Files.exists(batchDir));
+        Assertions.assertEquals("eof-clean", Files.readString(markerFile, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void deleteBatch_perEntryErrorTolerance() throws Exception {
+
+        Assumptions.assumeFalse(targetIsWindows());
         Assumptions.assumeFalse("root".equals(System.getProperty("user.name")));
 
         var cleanupJobKey = UuidFactory.DEFAULT.allocate().toString();
         var cleanupState = localExecutor.createBatch(cleanupJobKey);
         var cleanupDir = Path.of(cleanupState.getBatchDir());
-        var lockedDir = Files.createDirectory(cleanupDir.resolve("locked"));
+        cleanupState = localExecutor.addVolume(cleanupJobKey, cleanupState, "scratch", BatchVolumeType.SCRATCH_VOLUME);
+        var scratchDir = cleanupDir.resolve("scratch");
+        var unreadableDir = Files.createDirectory(scratchDir.resolve("unreadable"));
+        Files.writeString(unreadableDir.resolve("hidden.txt"), "h", StandardCharsets.UTF_8);
+        var lockedDir = Files.createDirectory(scratchDir.resolve("locked"));
         Files.writeString(lockedDir.resolve("stuck.txt"), "x", StandardCharsets.UTF_8);
-        var siblingDir = Files.createDirectory(cleanupDir.resolve("sibling"));
+        var siblingDir = Files.createDirectory(scratchDir.resolve("sibling"));
         var siblingFile = Files.writeString(siblingDir.resolve("ok.txt"), "ok", StandardCharsets.UTF_8);
 
+        Files.setPosixFilePermissions(unreadableDir, PosixFilePermissions.fromString("---------"));
         Files.setPosixFilePermissions(lockedDir, PosixFilePermissions.fromString("r-x------"));
         try {
             localExecutor.deleteBatch(cleanupJobKey, cleanupState);
 
-            Assertions.assertFalse(Files.exists(siblingFile), "Sibling file must be deleted despite locked dir");
-            Assertions.assertFalse(Files.exists(siblingDir), "Sibling dir must be deleted despite locked dir");
+            Assertions.assertFalse(Files.exists(siblingFile), "Sibling file must be deleted despite failing dirs");
+            Assertions.assertFalse(Files.exists(siblingDir), "Sibling dir must be deleted despite failing dirs");
+            Assertions.assertTrue(Files.exists(lockedDir), "Locked dir should remain when unlink fails");
         }
         finally {
+            if (Files.exists(unreadableDir)) {
+                Files.setPosixFilePermissions(unreadableDir, PosixFilePermissions.fromString("rwx------"));
+                Files.deleteIfExists(unreadableDir.resolve("hidden.txt"));
+                Files.deleteIfExists(unreadableDir);
+            }
             if (Files.exists(lockedDir)) {
                 Files.setPosixFilePermissions(lockedDir, PosixFilePermissions.fromString("rwx------"));
                 Files.deleteIfExists(lockedDir.resolve("stuck.txt"));
                 Files.deleteIfExists(lockedDir);
             }
+            Files.deleteIfExists(scratchDir);
             Files.deleteIfExists(cleanupDir);
         }
     }

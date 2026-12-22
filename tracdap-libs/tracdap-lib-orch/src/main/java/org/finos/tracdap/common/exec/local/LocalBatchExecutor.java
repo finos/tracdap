@@ -28,7 +28,9 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -56,7 +58,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
     private static final String JOB_DIR_TEMPLATE = "tracdap_%s_";
 
-    private static final boolean IS_WINDOWS = System.getProperty("os.name").toLowerCase().contains("windows");
+    private static final boolean IS_WINDOWS = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("windows");
     private static final String PYTHON_EXE = IS_WINDOWS ? "python.exe" : "python";
     private static final String VENV_BIN_SUBDIR = IS_WINDOWS ? "Scripts" : "bin";
     private static final String VENV_ENV_VAR = "VIRTUAL_ENV";
@@ -203,9 +205,18 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
             var batchDir = Path.of(batchState.getBatchDir());
             var volumeDir = batchDir.resolve(volumeName);
+            var targetPerms = volumePermissions(volumeType);
 
-            Files.createDirectory(volumeDir);
-            setPosixPermissions(volumeDir, volumePermissions(volumeType));
+            if (isPosixFileStore(batchDir)) {
+                var attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(targetPerms));
+                Files.createDirectory(volumeDir, attrs);
+            }
+            else {
+                Files.createDirectory(volumeDir);
+            }
+
+            // Re-apply explicitly in case a stricter process umask masked group bits (e.g. SCRATCH_VOLUME 0770)
+            setPosixPermissions(volumeDir, targetPerms);
 
             return batchState.withVolume(volumeName);
         }
@@ -252,10 +263,30 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
             var batchDir = Path.of(batchState.getBatchDir());
             var volumeDir = batchDir.resolve(volumeName);
-            var filePath = volumeDir.resolve(fileName);
+            var filePath = resolveVolumePath(volumeDir, fileName, false);
 
-            Files.write(filePath, fileContent, StandardOpenOption.CREATE_NEW);
-            setPosixPermissions(filePath, PERMS_CONFIG_FILE);
+            if (filePath == null) {
+                var errorMsg = String.format(
+                        "Job [%s] requested file path escapes volume [%s]: [%s]",
+                        jobKey, volumeName, fileName);
+                log.error(errorMsg);
+                throw new EExecutorValidation(errorMsg);
+            }
+
+            if (isPosixFileStore(volumeDir)) {
+                var attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(PERMS_CONFIG_FILE));
+                var options = Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                try (var channel = Files.newByteChannel(filePath, options, attrs)) {
+                    var buffer = ByteBuffer.wrap(fileContent);
+                    while (buffer.hasRemaining()) {
+                        channel.write(buffer);
+                    }
+                }
+                setPosixPermissions(filePath, PERMS_CONFIG_FILE);
+            }
+            else {
+                Files.write(filePath, fileContent, StandardOpenOption.CREATE_NEW);
+            }
 
             return batchState;
         }
@@ -387,43 +418,8 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
                     log.info("Cleaning up sandbox directory [{}]...", batchDir);
 
-                    try {
-                        Files.walkFileTree(batchDir, new SimpleFileVisitor<>() {
-                            @Override
-                            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                                try {
-                                    Files.deleteIfExists(file);
-                                }
-                                catch (IOException e) {
-                                    log.warn("Failed to delete sandbox file [{}]: {}", file, e.getMessage(), e);
-                                }
-                                return FileVisitResult.CONTINUE;
-                            }
-
-                            @Override
-                            public FileVisitResult visitFileFailed(Path file, IOException exc) {
-                                log.warn("Failed to visit sandbox entry [{}]: {}", file, exc.getMessage(), exc);
-                                return FileVisitResult.CONTINUE;
-                            }
-
-                            @Override
-                            public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
-                                if (exc != null) {
-                                    log.warn("Error traversing sandbox directory [{}]: {}", dir, exc.getMessage(), exc);
-                                }
-                                try {
-                                    Files.deleteIfExists(dir);
-                                }
-                                catch (IOException e) {
-                                    log.warn("Failed to delete sandbox directory [{}]: {}", dir, e.getMessage(), e);
-                                }
-                                return FileVisitResult.CONTINUE;
-                            }
-                        });
-                    }
-                    catch (IOException e) {
-                        log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
-                    }
+                    revokeGroupPermissionsBeforeCleanup(batchDir);
+                    deleteDirectoryTree(batchDir);
                 }
                 else {
                     log.debug("Sandbox directory [{}] does not exist, skipping cleanup", batchDir);
@@ -633,7 +629,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         if (rawPrefix == null || rawPrefix.isBlank())
             return List.of();
 
-        return List.of(rawPrefix.trim().split("\\s+"));
+        return List.of(rawPrefix.strip().split("\\s+"));
     }
 
     private Map<String, String> filterEnvironment(Map<String, String> source) {
@@ -673,10 +669,137 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         }
     }
 
+    private boolean isPosixFileStore(Path path) {
+
+        return Files.getFileAttributeView(path, PosixFileAttributeView.class) != null;
+    }
+
     private void setPosixPermissions(Path path, String permString) throws IOException {
 
-        if (Files.getFileAttributeView(path, PosixFileAttributeView.class) != null) {
+        if (isPosixFileStore(path)) {
             Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(permString));
+        }
+    }
+
+    private void revokeGroupPermissionsBeforeCleanup(Path batchDir) {
+
+        if (!isPosixFileStore(batchDir))
+            return;
+
+        try {
+            setPosixPermissions(batchDir, PERMS_OUTPUT_VOLUME);
+        }
+        catch (IOException e) {
+            log.debug("Could not tighten sandbox root [{}] before cleanup: {}", batchDir, e.getMessage());
+        }
+
+        try (var stream = Files.newDirectoryStream(batchDir)) {
+            for (var entry : stream) {
+                if (!Files.isSymbolicLink(entry) && Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
+                    try {
+                        setPosixPermissions(entry, PERMS_OUTPUT_VOLUME);
+                    }
+                    catch (IOException e) {
+                        log.debug("Could not tighten volume directory [{}] before cleanup: {}", entry, e.getMessage());
+                    }
+                }
+            }
+        }
+        catch (IOException e) {
+            log.debug("Could not list sandbox root [{}] before cleanup: {}", batchDir, e.getMessage());
+        }
+    }
+
+    private void deleteDirectoryTree(Path batchDir) {
+
+        try {
+            if (Files.isSymbolicLink(batchDir) || !Files.isDirectory(batchDir, LinkOption.NOFOLLOW_LINKS)) {
+                Files.deleteIfExists(batchDir);
+                return;
+            }
+
+            try (var stream = Files.newDirectoryStream(batchDir)) {
+                if (stream instanceof SecureDirectoryStream) {
+                    deleteSecureTree((SecureDirectoryStream<Path>) stream, batchDir);
+                    Files.deleteIfExists(batchDir);
+                    return;
+                }
+            }
+        }
+        catch (IOException e) {
+            log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
+        }
+
+        deleteDirectoryWalkTree(batchDir);
+    }
+
+    private void deleteSecureTree(SecureDirectoryStream<Path> dirStream, Path currentDir) {
+
+        for (var entry : dirStream) {
+            var entryName = entry.getFileName();
+            var entryPath = currentDir.resolve(entryName);
+
+            try {
+                var attrs = dirStream.getFileAttributeView(entryName, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                        .readAttributes();
+
+                if (attrs.isDirectory()) {
+                    try (var subStream = dirStream.newDirectoryStream(entryName, LinkOption.NOFOLLOW_LINKS)) {
+                        deleteSecureTree(subStream, entryPath);
+                    }
+                    catch (IOException e) {
+                        log.warn("Failed to traverse sandbox directory [{}]: {}", entryPath, e.getMessage(), e);
+                    }
+                    dirStream.deleteDirectory(entryName);
+                }
+                else {
+                    dirStream.deleteFile(entryName);
+                }
+            }
+            catch (IOException e) {
+                log.warn("Failed to delete sandbox entry [{}]: {}", entryPath, e.getMessage(), e);
+            }
+        }
+    }
+
+    private void deleteDirectoryWalkTree(Path batchDir) {
+
+        try {
+            Files.walkFileTree(batchDir, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    try {
+                        Files.deleteIfExists(file);
+                    }
+                    catch (IOException e) {
+                        log.warn("Failed to delete sandbox file [{}]: {}", file, e.getMessage(), e);
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    log.warn("Failed to visit sandbox entry [{}]: {}", file, exc.getMessage(), exc);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
+                    if (exc != null) {
+                        log.warn("Error traversing sandbox directory [{}]: {}", dir, exc.getMessage(), exc);
+                    }
+                    try {
+                        Files.deleteIfExists(dir);
+                    }
+                    catch (IOException e) {
+                        log.warn("Failed to delete sandbox directory [{}]: {}", dir, e.getMessage(), e);
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        }
+        catch (IOException e) {
+            log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
         }
     }
 
@@ -688,6 +811,9 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                     log.warn("Process for job [{}] did not exit within {}s after stdin EOF, attempting forced termination",
                             jobKey, STOP_EOF_GRACE_SECONDS);
                     process.destroyForcibly();
+                    if (!process.waitFor(DIRECT_TERM_GRACE_SECONDS, TimeUnit.SECONDS) && process.isAlive()) {
+                        log.warn("Process for job [{}] is still alive after forced termination attempt", jobKey);
+                    }
                 }
             }
             else {
@@ -750,20 +876,43 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         }
     }
 
-    private OutputFileResolution resolveSafeOutputFile(Path volumeDir, String fileName) {
+    private Path resolveVolumePath(Path volumeDir, String pathArg, boolean allowVolumeRoot) {
 
-        if (fileName == null || fileName.isBlank())
-            return OutputFileResolution.unsafe();
+        if (pathArg == null || pathArg.isBlank())
+            return null;
 
         final Path relativeName;
         try {
-            relativeName = Path.of(fileName);
+            relativeName = Path.of(pathArg);
         }
         catch (InvalidPathException e) {
-            return OutputFileResolution.unsafe();
+            return null;
         }
 
-        if (relativeName.isAbsolute())
+        if (relativeName.isAbsolute() || relativeName.getRoot() != null)
+            return null;
+
+        for (var component : relativeName) {
+            if ("..".equals(component.toString()))
+                return null;
+        }
+
+        var normalizedVolume = volumeDir.toAbsolutePath().normalize();
+        var normalizedTarget = normalizedVolume.resolve(relativeName).normalize();
+
+        if (!normalizedTarget.startsWith(normalizedVolume))
+            return null;
+
+        if (!allowVolumeRoot && normalizedTarget.equals(normalizedVolume))
+            return null;
+
+        return normalizedTarget;
+    }
+
+    private OutputFileResolution resolveSafeOutputFile(Path volumeDir, String fileName) {
+
+        var normalizedFile = resolveVolumePath(volumeDir, fileName, false);
+        if (normalizedFile == null)
             return OutputFileResolution.unsafe();
 
         if (Files.isSymbolicLink(volumeDir))
@@ -776,10 +925,6 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             return OutputFileResolution.unsafe();
 
         var normalizedVolume = volumeDir.toAbsolutePath().normalize();
-        var normalizedFile = normalizedVolume.resolve(relativeName).normalize();
-
-        if (!normalizedFile.startsWith(normalizedVolume) || normalizedFile.equals(normalizedVolume))
-            return OutputFileResolution.unsafe();
 
         var current = normalizedVolume;
         for (var component : normalizedVolume.relativize(normalizedFile)) {
@@ -796,7 +941,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         try {
             var realVolume = normalizedVolume.toRealPath();
             var realFile = normalizedFile.toRealPath();
-            if (!realFile.startsWith(realVolume))
+            if (!realFile.startsWith(realVolume) || realFile.equals(realVolume))
                 return OutputFileResolution.unsafe();
         }
         catch (IOException e) {
@@ -868,11 +1013,18 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                     throw new ETracInternal(errorMsg);
                 }
 
-                return batchDir
-                        .resolve(volume)
-                        .resolve(arg.getPathArg())
-                        .normalize()
-                        .toString();
+                var volumeDir = batchDir.resolve(volume);
+                var resolved = resolveVolumePath(volumeDir, arg.getPathArg(), true);
+
+                if (resolved == null) {
+                    var errorMsg = String.format(
+                            "Requested launch arg path escapes volume [%s]: [%s]",
+                            volume, arg.getPathArg());
+                    log.error(errorMsg);
+                    throw new EExecutorValidation(errorMsg);
+                }
+
+                return resolved.toString();
 
             default:
 
