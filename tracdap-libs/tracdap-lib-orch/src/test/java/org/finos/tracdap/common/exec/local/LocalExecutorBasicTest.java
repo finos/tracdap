@@ -565,6 +565,7 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
 
         Assumptions.assumeFalse(targetIsWindows());
 
+        var readyFile = tempDir.resolve("eof-ready.txt");
         var markerFile = tempDir.resolve("eof-marker.txt");
         var jobKey = UuidFactory.DEFAULT.allocate().toString();
         var batchState = localExecutor.createBatch(jobKey);
@@ -573,15 +574,25 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         var batchConfig = BatchConfig.forCommand(
                 LaunchCmd.custom("/bin/sh"),
                 List.of(LaunchArg.string("-c"),
-                        LaunchArg.string("trap '' TERM; cat >/dev/null; printf 'eof-clean' > '" + markerFile.toAbsolutePath() + "'")));
+                        LaunchArg.string("trap '' TERM; printf 'ready' > '" + readyFile.toAbsolutePath() + "'; cat >/dev/null; printf 'eof-clean' > '" + markerFile.toAbsolutePath() + "'")));
 
         batchState = localExecutor.submitBatch(jobKey, batchState, batchConfig);
-        Assertions.assertEquals(BatchStatusCode.RUNNING,
-                localExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
+        boolean deleted = false;
+        try {
+            awaitFile(readyFile, 5000);
+            Assertions.assertEquals(BatchStatusCode.RUNNING,
+                    localExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
 
-        localExecutor.deleteBatch(jobKey, batchState);
-        Assertions.assertFalse(Files.exists(batchDir));
-        Assertions.assertEquals("eof-clean", Files.readString(markerFile, StandardCharsets.UTF_8));
+            localExecutor.deleteBatch(jobKey, batchState);
+            deleted = true;
+            Assertions.assertFalse(Files.exists(batchDir));
+            Assertions.assertEquals("eof-clean", Files.readString(markerFile, StandardCharsets.UTF_8));
+        }
+        finally {
+            if (!deleted) {
+                localExecutor.deleteBatch(jobKey, batchState);
+            }
+        }
     }
 
     @Test
@@ -590,6 +601,7 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         Assumptions.assumeFalse(targetIsWindows());
 
         var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
+        var readyFile = tempDir.resolve("prefix-eof-ready.txt");
         var markerFile = tempDir.resolve("prefix-eof-marker.txt");
         var wrapperScript = tempDir.resolve("exec-wrapper.sh");
         Assumptions.assumeFalse(wrapperScript.toString().matches(".*\\s.*"));
@@ -608,19 +620,30 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         var jobKey = UuidFactory.DEFAULT.allocate().toString();
         var batchState = prefixedExecutor.createBatch(jobKey);
         var batchDir = Path.of(batchState.getBatchDir());
+        boolean deleted = false;
 
-        var batchConfig = BatchConfig.forCommand(
-                LaunchCmd.custom("/bin/sh"),
-                List.of(LaunchArg.string("-c"),
-                        LaunchArg.string("trap '' TERM; cat >/dev/null; printf 'eof-clean' > '" + markerFile.toAbsolutePath() + "'")));
+        try {
+            var batchConfig = BatchConfig.forCommand(
+                    LaunchCmd.custom("/bin/sh"),
+                    List.of(LaunchArg.string("-c"),
+                            LaunchArg.string("trap '' TERM; printf 'ready' > '" + readyFile.toAbsolutePath() + "'; cat >/dev/null; printf 'eof-clean' > '" + markerFile.toAbsolutePath() + "'")));
 
-        batchState = prefixedExecutor.submitBatch(jobKey, batchState, batchConfig);
-        Assertions.assertEquals(BatchStatusCode.RUNNING,
-                prefixedExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
+            batchState = prefixedExecutor.submitBatch(jobKey, batchState, batchConfig);
+            awaitFile(readyFile, 5000);
+            Assertions.assertEquals(BatchStatusCode.RUNNING,
+                    prefixedExecutor.getBatchStatus(jobKey, batchState).getStatusCode());
 
-        prefixedExecutor.deleteBatch(jobKey, batchState);
-        Assertions.assertFalse(Files.exists(batchDir));
-        Assertions.assertEquals("eof-clean", Files.readString(markerFile, StandardCharsets.UTF_8));
+            prefixedExecutor.deleteBatch(jobKey, batchState);
+            deleted = true;
+            Assertions.assertFalse(Files.exists(batchDir));
+            Assertions.assertEquals("eof-clean", Files.readString(markerFile, StandardCharsets.UTF_8));
+        }
+        finally {
+            if (!deleted) {
+                prefixedExecutor.deleteBatch(jobKey, batchState);
+            }
+            prefixedExecutor.stop();
+        }
     }
 
     @Test
@@ -723,6 +746,9 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
             var stdout = new String(
                     localExecutor.getOutputFile(jobKey, batchState, "log", "stdout.log"),
                     StandardCharsets.UTF_8).trim();
+            if (targetIsWindows() && stdout.length() >= 2 && stdout.startsWith("\"") && stdout.endsWith("\"")) {
+                stdout = stdout.substring(1, stdout.length() - 1);
+            }
             var expected = batchDir.resolve("scratch").toAbsolutePath().normalize().toString();
             Assertions.assertEquals(expected, stdout);
         }
@@ -754,6 +780,58 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         Assertions.assertTrue(Files.exists(keepFile));
         Assertions.assertEquals("rwxr-x---",
                 PosixFilePermissions.toString(Files.getPosixFilePermissions(externalTarget)));
+    }
+
+    @Test
+    void decodeLaunchArg_rejectsSymlinkInVolume(@TempDir Path tempDir) throws Exception {
+
+        Assumptions.assumeFalse(targetIsWindows());
+
+        var externalDir = Files.createDirectory(tempDir.resolve("external"));
+        var jobKey = UuidFactory.DEFAULT.allocate().toString();
+        var batchState = localExecutor.createBatch(jobKey);
+        var batchDir = Path.of(batchState.getBatchDir());
+
+        try {
+            batchState = localExecutor.addVolume(jobKey, batchState, "scratch", BatchVolumeType.SCRATCH_VOLUME);
+            batchState = localExecutor.addVolume(jobKey, batchState, "log", BatchVolumeType.OUTPUT_VOLUME);
+            Files.createSymbolicLink(batchDir.resolve("scratch").resolve("sublink"), externalDir);
+            Files.createSymbolicLink(batchDir.resolve("log").resolve("loglink"), externalDir);
+            var finalState = batchState;
+
+            var nestedConfig = BatchConfig.forCommand(
+                    LaunchCmd.custom("true"),
+                    List.of(LaunchArg.path("scratch", "sublink/file.txt")));
+            Assertions.assertThrows(EExecutorAccess.class, () ->
+                    localExecutor.submitBatch(jobKey, finalState, nestedConfig));
+
+            var directConfig = BatchConfig.forCommand(
+                    LaunchCmd.custom("true"),
+                    List.of(LaunchArg.path("scratch", "sublink")));
+            Assertions.assertThrows(EExecutorAccess.class, () ->
+                    localExecutor.submitBatch(jobKey, finalState, directConfig));
+
+            var redirectConfig = BatchConfig.forCommand(LaunchCmd.custom("true"), List.of());
+            redirectConfig.addLoggingRedirect(
+                    LaunchArg.path("log", "loglink/stdout.log"),
+                    LaunchArg.path("log", "stderr.log"));
+            Assertions.assertThrows(EExecutorAccess.class, () ->
+                    localExecutor.submitBatch(jobKey, finalState, redirectConfig));
+        }
+        finally {
+            localExecutor.deleteBatch(jobKey, batchState);
+        }
+    }
+
+    private void awaitFile(Path file, long timeoutMs) throws InterruptedException {
+
+        var deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (Files.exists(file))
+                return;
+            TimeUnit.MILLISECONDS.sleep(25);
+        }
+        Assertions.fail("Timed out waiting for file: " + file);
     }
 
     private void awaitCompletion(String jobKey, LocalBatchState state, long timeoutMs) throws InterruptedException {
