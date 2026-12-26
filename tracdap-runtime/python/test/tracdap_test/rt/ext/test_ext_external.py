@@ -14,7 +14,11 @@
 #  limitations under the License.
 
 import http.server
+import os
 import pathlib
+import shutil
+import ssl
+import subprocess
 import tempfile as temp
 import threading
 import typing as _tp
@@ -101,6 +105,15 @@ class ExtExternalSystemTest(unittest.TestCase):
         log.configure_logging()
         plugins.PluginManagerImpl.register_core_plugins()
 
+        use_tls = "CI" in os.environ or shutil.which("openssl") is not None
+        cert_file = None
+        key_file = None
+
+        if use_tls:
+            cls._cert_dir = temp.TemporaryDirectory()
+            cls.addClassCleanup(cls._cert_dir.cleanup)
+            cert_file, key_file = cls._generate_self_signed_cert(pathlib.Path(cls._cert_dir.name))
+
         expected_path = cls.DOWNLOAD_PATH
         response_body = cls.RESPONSE_BODY
 
@@ -122,13 +135,45 @@ class ExtExternalSystemTest(unittest.TestCase):
                 pass
 
         server = _LocalHttpServer(("127.0.0.1", 0), _Handler)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        thread.start()
+        try:
+            if use_tls:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+                server.socket = context.wrap_socket(server.socket, server_side=True)
 
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+        except BaseException:
+            server.server_close()
+            raise
+
+        cls._use_tls = use_tls
+        cls._cert_file = cert_file
         cls._server = server
         cls._server_thread = thread
-        cls._server_port = server.server_address[1]
+        cls._server_port = port
         cls.addClassCleanup(cls._stop_http_server)
+
+    @staticmethod
+    def _generate_self_signed_cert(cert_dir: pathlib.Path) -> _tp.Tuple[pathlib.Path, pathlib.Path]:
+
+        cert_file = cert_dir.joinpath("test_cert.pem")
+        key_file = cert_dir.joinpath("test_key.pem")
+
+        proc = subprocess.run([
+            "openssl", "req", "-new", "-newkey", "rsa:2048", "-days", "1",
+            "-nodes", "-x509", "-out", str(cert_file), "-keyout", str(key_file),
+            "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName = IP:127.0.0.1,DNS:localhost",
+            "-addext", "keyUsage = keyEncipherment, dataEncipherment, digitalSignature",
+            "-addext", "extendedKeyUsage = serverAuth"
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"openssl failed (exit {proc.returncode}): {proc.stderr.strip()}")
+
+        return cert_file, key_file
 
     @classmethod
     def _stop_http_server(cls) -> None:
@@ -147,6 +192,9 @@ class ExtExternalSystemTest(unittest.TestCase):
         sys_config.properties["storage.default.location"] = "storage_1"
         sys_config.properties["storage.default.format"] = "CSV"
 
+        if self._use_tls:
+            sys_config.properties["network.ssl.caCertificates"] = str(self._cert_file)
+
         sys_config.resources["storage_1"] = meta.ResourceDefinition(
             resourceType=meta.ResourceType.INTERNAL_STORAGE,
             protocol="LOCAL",
@@ -156,7 +204,7 @@ class ExtExternalSystemTest(unittest.TestCase):
             resourceType=meta.ResourceType.EXTERNAL_SYSTEM,
             protocol="test-ext-external",
             properties={
-                "scheme": "http",
+                "scheme": "https" if self._use_tls else "http",
                 "host": "127.0.0.1",
                 "port": str(self._server_port)
             })

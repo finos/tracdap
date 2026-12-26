@@ -144,14 +144,17 @@ class HttpExtensionTest(unittest.TestCase):
         cert_file = cert_dir.joinpath("test_cert.pem")
         key_file = cert_dir.joinpath("test_key.pem")
 
-        subprocess.run([
+        proc = subprocess.run([
             "openssl", "req", "-new", "-newkey", "rsa:2048", "-days", "1",
             "-nodes", "-x509", "-out", str(cert_file), "-keyout", str(key_file),
             "-subj", "/CN=127.0.0.1",
             "-addext", "subjectAltName = IP:127.0.0.1,DNS:localhost",
             "-addext", "keyUsage = keyEncipherment, dataEncipherment, digitalSignature",
             "-addext", "extendedKeyUsage = serverAuth"
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"openssl failed (exit {proc.returncode}): {proc.stderr.strip()}")
 
         return cert_file, key_file
 
@@ -179,13 +182,17 @@ class HttpExtensionTest(unittest.TestCase):
                 pass
 
         server = _LocalHttpsServer(("127.0.0.1", 0), _Handler)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        port = server.server_address[1]
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            port = server.server_address[1]
 
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        thread.start()
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+        except BaseException:
+            server.server_close()
+            raise
 
         return server, thread, port
 
