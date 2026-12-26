@@ -261,6 +261,16 @@
         <cve>CVE-2026-109461</cve>
     </suppress>
 
+    <!-- CVE-2026-108469 is a browser XSS (CWE-79) in MSAL for JavaScript (@azure/msal-browser popup relay). -->
+    <!-- OWASP matches it against the Java library com.microsoft.azure:msal4j via the generic -->
+    <!-- CPE microsoft:authentication_library. -->
+    <!-- https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-108469 -->
+
+    <suppress>
+        <packageUrl regex="true">^pkg:maven/com\.microsoft\.azure/msal4j@.*$</packageUrl>
+        <cve>CVE-2026-108469</cve>
+    </suppress>
+
 
     <!-- ================== -->
     <!-- Special exceptions -->
