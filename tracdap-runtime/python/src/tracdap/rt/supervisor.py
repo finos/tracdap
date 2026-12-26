@@ -17,6 +17,7 @@
 
 import errno
 import os
+import re
 import select
 import signal
 import stat
@@ -25,7 +26,9 @@ import sys
 import time
 
 LAUNCH_MODULE_ARGS = ("-m", "tracdap.rt.launch")
+PYTHON_BASENAME_RE = re.compile(r"python(3(\.\d+)?)?")
 TERM_GRACE_SECONDS = 5.0
+KILL_WAIT_SECONDS = 1.0
 
 
 def _parse_scratch_args(args):
@@ -46,12 +49,16 @@ def _parse_scratch_args(args):
 
 
 def _cleanup_dir(root_path):
+    root_path = root_path.rstrip(os.sep)
+    if not root_path:
+        return
     try:
-        st = os.lstat(root_path)
+        root_st = os.lstat(root_path)
     except OSError:
         return
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         return
+    root_mode = (stat.S_IMODE(root_st.st_mode) & ~0o777) | 0o770
     stack = [(root_path, False, False)]
     while stack:
         path, remove_self, expanded = stack.pop()
@@ -63,12 +70,13 @@ def _cleanup_dir(root_path):
                     pass
             continue
         try:
-            os.chmod(path, 0o770)
+            os.chmod(path, 0o770 if remove_self else root_mode)
         except OSError:
             pass
         stack.append((path, remove_self, True))
         try:
-            entries = list(os.scandir(path))
+            with os.scandir(path) as it:
+                entries = list(it)
         except OSError:
             continue
         for entry in entries:
@@ -94,6 +102,7 @@ def _terminate_pgid(proc, grace_seconds):
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
+        proc.wait()
         return
     try:
         proc.wait(timeout=max(0.0, deadline - time.monotonic()))
@@ -107,6 +116,9 @@ def _terminate_pgid(proc, grace_seconds):
         except (ProcessLookupError, PermissionError):
             pass
     proc.wait()
+    kill_deadline = time.monotonic() + KILL_WAIT_SECONDS
+    while _pgid_alive(proc.pid) and time.monotonic() < kill_deadline:
+        time.sleep(0.02)
 
 
 def _validate_command(args, allowed_prefix=None):
@@ -117,7 +129,12 @@ def _validate_command(args, allowed_prefix=None):
         if len(args) < len(prefix) or tuple(args[:len(prefix)]) != prefix:
             return None, None
         return list(args), args[len(prefix):]
-    if len(args) < 3 or not args[0] or tuple(args[1:3]) != LAUNCH_MODULE_ARGS:
+    if (
+        len(args) < 3
+        or not os.path.isabs(args[0])
+        or PYTHON_BASENAME_RE.fullmatch(os.path.basename(args[0])) is None
+        or tuple(args[1:3]) != LAUNCH_MODULE_ARGS
+    ):
         return None, None
     return list(args), args[3:]
 
@@ -137,32 +154,47 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
 
     scratch_dir, persist = _parse_scratch_args(extra_args)
 
-    pipe_r, pipe_w = os.pipe()
-    os.set_blocking(pipe_r, False)
-    os.set_blocking(pipe_w, False)
-    stop_requested = False
-
-    def _wake(signum, _frame):
-        nonlocal stop_requested
-        if signum == signal.SIGTERM:
-            stop_requested = True
-        try:
-            os.write(pipe_w, b"x")
-        except OSError:
-            pass
-
-    prev_sigchld = signal.signal(signal.SIGCHLD, _wake)
-    prev_sigterm = signal.signal(signal.SIGTERM, _wake)
+    pipe_r = None
+    pipe_w = None
+    prev_handlers = {}
+    stop_signal = None
+    proc = None
 
     try:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True)
+        pipe_r, pipe_w = os.pipe()
+        os.set_blocking(pipe_r, False)
+        os.set_blocking(pipe_w, False)
+
+        stop_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+        def _wake(signum, _frame):
+            nonlocal stop_signal
+            if signum in stop_signals and stop_signal is None:
+                stop_signal = signum
+            try:
+                os.write(pipe_w, b"x")
+            except OSError:
+                pass
+
+        for sig in (signal.SIGCHLD, *stop_signals):
+            prev_handlers[sig] = signal.signal(sig, _wake)
+
+        if stop_signal is not None:
+            return 128 + stop_signal
+
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            sys.stderr.write(f"trac-job-launch: failed to exec {cmd[0]}: {exc}\n")
+            return 127 if exc.errno == errno.ENOENT else 126
+
         poller = select.poll()
         poller.register(pipe_r, select.POLLIN)
         poller.register(stdin_fd, select.POLLIN)
 
         terminated = False
         while proc.poll() is None:
-            if stop_requested:
+            if stop_signal is not None:
                 _terminate_pgid(proc, term_grace)
                 terminated = True
                 break
@@ -191,7 +223,7 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
                         stdin_eof = True
             if proc.poll() is not None:
                 break
-            if stop_requested or stdin_eof:
+            if stop_signal is not None or stdin_eof:
                 _terminate_pgid(proc, term_grace)
                 terminated = True
                 break
@@ -201,10 +233,14 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
             _terminate_pgid(proc, term_grace)
         return rc if rc >= 0 else 128 + (-rc)
     finally:
-        signal.signal(signal.SIGCHLD, prev_sigchld)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        os.close(pipe_r)
-        os.close(pipe_w)
+        if proc is not None and (proc.poll() is None or _pgid_alive(proc.pid)):
+            _terminate_pgid(proc, term_grace)
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
+        if pipe_r is not None:
+            os.close(pipe_r)
+        if pipe_w is not None:
+            os.close(pipe_w)
         if scratch_dir and not persist:
             _cleanup_dir(scratch_dir)
 
