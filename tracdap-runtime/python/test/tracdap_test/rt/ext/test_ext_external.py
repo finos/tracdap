@@ -13,9 +13,15 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
-import typing as _tp
+import http.server
+import os
 import pathlib
+import shutil
+import ssl
+import subprocess
 import tempfile as temp
+import threading
+import typing as _tp
 import unittest
 from http.client import HTTPConnection
 
@@ -33,6 +39,10 @@ import tracdap.rt._impl.core.util as util  # noqa
 ROOT_DIR = pathlib.Path(__file__).parent \
     .joinpath("../../../../../..") \
     .resolve()
+
+
+class _LocalHttpServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
 
 
 class ExternalSystemModel(trac.TracModel):
@@ -75,6 +85,7 @@ class ExternalSystemModel(trac.TracModel):
 
             response = github_content.getresponse()
             response_data = response.read()
+            self.TEST_CASE.assertEqual(200, response.status)
             response_text = response_data.decode("utf-8")
             actual_first_line = response_text.splitlines()[0]
 
@@ -85,11 +96,93 @@ class ExternalSystemModel(trac.TracModel):
 class ExtExternalSystemTest(unittest.TestCase):
 
     PLUGIN_PACKAGE = "tracdap_test.rt.ext.plugins"
+    DOWNLOAD_PATH = "/test/readme.md"
+    FIRST_LINE = "# ![TRAC: The modern model platform](doc/_images/tracmmp_horizontal_400.png)"
+    RESPONSE_BODY = (FIRST_LINE + "\n\nTest content\n").encode("utf-8")
 
     @classmethod
     def setUpClass(cls) -> None:
         log.configure_logging()
         plugins.PluginManagerImpl.register_core_plugins()
+
+        use_tls = "CI" in os.environ or shutil.which("openssl") is not None
+        cert_file = None
+        key_file = None
+
+        if use_tls:
+            cls._cert_dir = temp.TemporaryDirectory()
+            cls.addClassCleanup(cls._cert_dir.cleanup)
+            cert_file, key_file = cls._generate_self_signed_cert(pathlib.Path(cls._cert_dir.name))
+
+        expected_path = cls.DOWNLOAD_PATH
+        response_body = cls.RESPONSE_BODY
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+
+            def do_GET(self):  # noqa
+                if self.path == expected_path:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(response_body)))
+                    self.end_headers()
+                    self.wfile.write(response_body)
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+            def log_message(self, format, *args):  # noqa
+                pass
+
+        server = _LocalHttpServer(("127.0.0.1", 0), _Handler)
+        try:
+            if use_tls:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+                server.socket = context.wrap_socket(server.socket, server_side=True)
+
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+        except BaseException:
+            server.server_close()
+            raise
+
+        cls._use_tls = use_tls
+        cls._cert_file = cert_file
+        cls._server = server
+        cls._server_thread = thread
+        cls._server_port = port
+        cls.addClassCleanup(cls._stop_http_server)
+
+    @staticmethod
+    def _generate_self_signed_cert(cert_dir: pathlib.Path) -> _tp.Tuple[pathlib.Path, pathlib.Path]:
+
+        cert_file = cert_dir.joinpath("test_cert.pem")
+        key_file = cert_dir.joinpath("test_key.pem")
+
+        proc = subprocess.run([
+            "openssl", "req", "-new", "-newkey", "rsa:2048", "-days", "1",
+            "-nodes", "-x509", "-out", str(cert_file), "-keyout", str(key_file),
+            "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName = IP:127.0.0.1,DNS:localhost",
+            "-addext", "keyUsage = keyEncipherment, dataEncipherment, digitalSignature",
+            "-addext", "extendedKeyUsage = serverAuth"
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"openssl failed (exit {proc.returncode}): {proc.stderr.strip()}")
+
+        return cert_file, key_file
+
+    @classmethod
+    def _stop_http_server(cls) -> None:
+        if cls._server is not None:
+            cls._server.shutdown()
+            cls._server.server_close()
+            cls._server_thread.join(timeout=5)
+            cls._server = None
+            cls._server_thread = None
 
     def setUp(self) -> None:
 
@@ -98,6 +191,9 @@ class ExtExternalSystemTest(unittest.TestCase):
         sys_config = cfg.RuntimeConfig()
         sys_config.properties["storage.default.location"] = "storage_1"
         sys_config.properties["storage.default.format"] = "CSV"
+
+        if self._use_tls:
+            sys_config.properties["network.ssl.caCertificates"] = str(self._cert_file)
 
         sys_config.resources["storage_1"] = meta.ResourceDefinition(
             resourceType=meta.ResourceType.INTERNAL_STORAGE,
@@ -108,19 +204,16 @@ class ExtExternalSystemTest(unittest.TestCase):
             resourceType=meta.ResourceType.EXTERNAL_SYSTEM,
             protocol="test-ext-external",
             properties={
-                "scheme": "https",
-                "host": "raw.githubusercontent.com",
-                "port": "443"
+                "scheme": "https" if self._use_tls else "http",
+                "host": "127.0.0.1",
+                "port": str(self._server_port)
             })
-
-        download_path = "/finos/tracdap/refs/heads/main/README.md"
-        first_line = "# ![TRAC: The modern model platform](doc/_images/tracmmp_horizontal_400.png)"
 
         job_config = cfg.JobConfig(job=meta.JobDefinition(
             runModel=meta.RunModelJob(
                 parameters={  # noqa
-                    "download_path": download_path,
-                    "first_line": first_line
+                    "download_path": self.DOWNLOAD_PATH,
+                    "first_line": self.FIRST_LINE
                 }
             )
         ))
