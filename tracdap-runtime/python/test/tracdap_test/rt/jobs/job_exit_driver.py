@@ -24,6 +24,7 @@ exits while a write is still in progress.
 
 import sys
 import threading
+import typing as tp
 
 import tracdap.rt.launch.launch as launch  # noqa
 import tracdap.rt._impl.core.storage as storage  # noqa
@@ -31,31 +32,50 @@ import tracdap.rt._impl.core.storage as storage  # noqa
 
 PROGRESS_FILE_NAME = "trac_job_progress.json"
 HELD_WRITE_MESSAGE = "Progress write held open"
+HELD_WRITE_WAIT_TIMEOUT = 30.0
 
 
-def hold_progress_writes():
+def hold_progress_writes() -> tp.Tuple[threading.Event, tp.List[BaseException]]:
 
     write_bytes = storage.CommonFileStorage.write_bytes
+    write_held = threading.Event()
+    write_errors: tp.List[BaseException] = []
 
     def held_write(file_storage, storage_path: str, data: bytes):
 
         if not storage_path.endswith(PROGRESS_FILE_NAME):
             return write_bytes(file_storage, storage_path, data)
 
-        with file_storage.write_byte_stream(storage_path) as stream:
-            stream.write(data)
-            print(HELD_WRITE_MESSAGE, flush=True)
-            threading.Event().wait()
+        try:
+            with file_storage.write_byte_stream(storage_path) as stream:
+                stream.write(data)
+                print(HELD_WRITE_MESSAGE, flush=True)
+                write_held.set()
+                threading.Event().wait()
+        except BaseException as e:
+            write_errors.append(e)
+            write_held.set()
+            raise
 
     storage.CommonFileStorage.write_bytes = held_write
+    return write_held, write_errors
 
 
 def main(args):
 
+    write_held = None
+    write_errors: tp.List[BaseException] = []
+
     if "--hold-progress-write" in args:
-        hold_progress_writes()
+        write_held, write_errors = hold_progress_writes()
 
     launch.launch_cli(["--sys-config", args[0], "--job-config", args[1], "--dev-mode"])
+
+    if write_held is not None:
+        if not write_held.wait(timeout=HELD_WRITE_WAIT_TIMEOUT):
+            raise RuntimeError("Timed out waiting for held progress write")
+        if write_errors:
+            raise RuntimeError(f"Held progress write failed: {write_errors[0]}") from write_errors[0]
 
 
 if __name__ == "__main__":
