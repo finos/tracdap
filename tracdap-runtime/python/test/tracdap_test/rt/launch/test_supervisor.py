@@ -65,6 +65,7 @@ class SupervisorTest(unittest.TestCase):
                     on_ready(close_stdin)
                 except BaseException as exc:
                     errors.append(exc)
+                    close_stdin()
             t = threading.Thread(target=_worker, daemon=True)
             t.start()
         try:
@@ -240,7 +241,7 @@ class SupervisorTest(unittest.TestCase):
             rc = self._run_with_pipe(
                 [*prefix, code],
                 allowed_prefix=prefix,
-                term_grace=0.3,
+                term_grace=1.5,
                 on_ready=_close_after_ready,
             )
             self.assertEqual(0, rc)
@@ -314,15 +315,23 @@ class SupervisorTest(unittest.TestCase):
             self.assertEqual(0, rc)
             self.assertTrue(os.path.exists(persisted))
 
-            # Form 4: symlink root with trailing slash must not delete target
+            # Form 4: symlink root with trailing / or /. and relative/traversal paths must not delete target
             symlink_root = os.path.join(tmp, "symlink_root")
             os.symlink(external, symlink_root)
-            rc = self._run_with_pipe(
-                [*prefix, "pass", "--scratch-dir", symlink_root + os.sep],
-                allowed_prefix=prefix,
-            )
-            self.assertEqual(0, rc)
-            self.assertTrue(os.path.exists(keep_file))
+            for unsafe_path in (
+                symlink_root + "/",
+                symlink_root + "/.",
+                symlink_root + "/./",
+                os.path.join(scratch3, "..", "external"),
+                ".",
+                "..",
+            ):
+                rc = self._run_with_pipe(
+                    [*prefix, "pass", "--scratch-dir", unsafe_path],
+                    allowed_prefix=prefix,
+                )
+                self.assertEqual(0, rc)
+                self.assertTrue(os.path.exists(keep_file))
 
     def _assert_pid_exited(self, pid, timeout=2.0):
         deadline = time.monotonic() + timeout

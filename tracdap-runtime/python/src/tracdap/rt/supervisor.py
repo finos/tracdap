@@ -17,6 +17,7 @@
 
 import errno
 import os
+import posixpath
 import re
 import select
 import signal
@@ -48,45 +49,96 @@ def _parse_scratch_args(args):
     return scratch_dir, persist
 
 
+def _open_dir_unlocked(name, parent_fd=None, preserve_special=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except PermissionError:
+        st = os.lstat(name, dir_fd=parent_fd)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return None
+        mode = (stat.S_IMODE(st.st_mode) & ~0o777) | 0o770 if preserve_special else 0o770
+        os.chmod(name, mode, dir_fd=parent_fd)
+        fd = os.open(name, flags, dir_fd=parent_fd)
+        fst = os.fstat(fd)
+        if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            os.close(fd)
+            return None
+        return fd
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        mode = (stat.S_IMODE(fst.st_mode) & ~0o777) | 0o770 if preserve_special else 0o770
+        os.fchmod(fd, mode)
+    except OSError:
+        pass
+    return fd
+
+
 def _cleanup_dir(root_path):
-    root_path = root_path.rstrip(os.sep)
-    if not root_path:
+    if not posixpath.isabs(root_path) or ".." in root_path.split("/"):
+        return
+    root_path = posixpath.normpath(root_path)
+    if root_path == "/":
         return
     try:
-        root_st = os.lstat(root_path)
+        root_fd = _open_dir_unlocked(root_path, preserve_special=True)
     except OSError:
         return
-    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+    if root_fd is None:
         return
-    root_mode = (stat.S_IMODE(root_st.st_mode) & ~0o777) | 0o770
-    stack = [(root_path, False, False)]
-    while stack:
-        path, remove_self, expanded = stack.pop()
-        if expanded:
-            if remove_self:
+    stack = [(root_fd, None, None, None)]
+    try:
+        while stack:
+            dir_fd, parent_fd, name, it = stack[-1]
+            if it is None:
                 try:
-                    os.rmdir(path)
+                    it = os.scandir(dir_fd)
+                except OSError:
+                    stack.pop()
+                    os.close(dir_fd)
+                    continue
+                stack[-1] = (dir_fd, parent_fd, name, it)
+            try:
+                entry = next(it)
+            except StopIteration:
+                it.close()
+                stack.pop()
+                os.close(dir_fd)
+                if parent_fd is not None and name is not None:
+                    try:
+                        os.rmdir(name, dir_fd=parent_fd)
+                    except OSError:
+                        pass
+                continue
+            except OSError:
+                it.close()
+                stack.pop()
+                os.close(dir_fd)
+                continue
+            try:
+                is_subdir = not entry.is_symlink() and entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_subdir:
+                try:
+                    child_fd = _open_dir_unlocked(entry.name, parent_fd=dir_fd)
+                except OSError:
+                    child_fd = None
+                if child_fd is not None:
+                    stack.append((child_fd, dir_fd, entry.name, None))
+            else:
+                try:
+                    os.unlink(entry.name, dir_fd=dir_fd)
                 except OSError:
                     pass
-            continue
-        try:
-            os.chmod(path, 0o770 if remove_self else root_mode)
-        except OSError:
-            pass
-        stack.append((path, remove_self, True))
-        try:
-            with os.scandir(path) as it:
-                entries = list(it)
-        except OSError:
-            continue
-        for entry in entries:
-            try:
-                if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
-                    stack.append((entry.path, True, False))
-                else:
-                    os.unlink(entry.path)
-            except OSError:
-                pass
+    finally:
+        while stack:
+            dir_fd, _parent_fd, _name, it = stack.pop()
+            if it is not None:
+                it.close()
+            os.close(dir_fd)
 
 
 def _pgid_alive(pgid):
@@ -122,6 +174,10 @@ def _terminate_pgid(proc, grace_seconds):
 
 
 def _validate_command(args, allowed_prefix=None):
+    """Sanity-check command shape for trusted caller (trac_platform -> trac_runtime privilege drop).
+
+    Path allowlisting beyond an absolute Python interpreter basename is left to the host/sudoers layer.
+    """
     if args and args[0] == "--":
         args = args[1:]
     if allowed_prefix is not None:
@@ -131,8 +187,8 @@ def _validate_command(args, allowed_prefix=None):
         return list(args), args[len(prefix):]
     if (
         len(args) < 3
-        or not os.path.isabs(args[0])
-        or PYTHON_BASENAME_RE.fullmatch(os.path.basename(args[0])) is None
+        or not posixpath.isabs(args[0])
+        or PYTHON_BASENAME_RE.fullmatch(posixpath.basename(args[0])) is None
         or tuple(args[1:3]) != LAUNCH_MODULE_ARGS
     ):
         return None, None
@@ -157,15 +213,15 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
     pipe_r = None
     pipe_w = None
     prev_handlers = {}
+    stop_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     stop_signal = None
     proc = None
+    terminated = False
 
     try:
         pipe_r, pipe_w = os.pipe()
         os.set_blocking(pipe_r, False)
         os.set_blocking(pipe_w, False)
-
-        stop_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
         def _wake(signum, _frame):
             nonlocal stop_signal
@@ -192,7 +248,6 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
         poller.register(pipe_r, select.POLLIN)
         poller.register(stdin_fd, select.POLLIN)
 
-        terminated = False
         while proc.poll() is None:
             if stop_signal is not None:
                 _terminate_pgid(proc, term_grace)
@@ -231,18 +286,27 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
         rc = proc.wait()
         if not terminated and _pgid_alive(proc.pid):
             _terminate_pgid(proc, term_grace)
+            terminated = True
         return rc if rc >= 0 else 128 + (-rc)
     finally:
-        if proc is not None and (proc.poll() is None or _pgid_alive(proc.pid)):
-            _terminate_pgid(proc, term_grace)
-        for sig, handler in prev_handlers.items():
-            signal.signal(sig, handler)
-        if pipe_r is not None:
-            os.close(pipe_r)
-        if pipe_w is not None:
-            os.close(pipe_w)
-        if scratch_dir and not persist:
-            _cleanup_dir(scratch_dir)
+        try:
+            for sig in stop_signals:
+                if sig in prev_handlers:
+                    signal.signal(sig, signal.SIG_IGN)
+            if signal.SIGCHLD in prev_handlers:
+                signal.signal(signal.SIGCHLD, prev_handlers[signal.SIGCHLD])
+            if proc is not None and not terminated and (proc.poll() is None or _pgid_alive(proc.pid)):
+                _terminate_pgid(proc, term_grace)
+            if pipe_r is not None:
+                os.close(pipe_r)
+            if pipe_w is not None:
+                os.close(pipe_w)
+            if scratch_dir and not persist:
+                _cleanup_dir(scratch_dir)
+        finally:
+            for sig in stop_signals:
+                if sig in prev_handlers:
+                    signal.signal(sig, prev_handlers[sig])
 
 
 if __name__ == "__main__":
