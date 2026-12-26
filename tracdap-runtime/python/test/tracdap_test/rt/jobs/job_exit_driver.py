@@ -33,29 +33,38 @@ PROGRESS_FILE_NAME = "trac_job_progress.json"
 HELD_WRITE_MESSAGE = "Progress write held open"
 
 
-def hold_progress_writes():
+def hold_progress_writes() -> threading.Event:
 
     write_bytes = storage.CommonFileStorage.write_bytes
+    write_held = threading.Event()
 
     def held_write(file_storage, storage_path: str, data: bytes):
 
         if not storage_path.endswith(PROGRESS_FILE_NAME):
             return write_bytes(file_storage, storage_path, data)
 
-        with file_storage.write_byte_stream(storage_path) as stream:
-            stream.write(data)
-            print(HELD_WRITE_MESSAGE, flush=True)
-            threading.Event().wait()
+        try:
+            with file_storage.write_byte_stream(storage_path) as stream:
+                stream.write(data)
+                print(HELD_WRITE_MESSAGE, flush=True)
+                write_held.set()
+                threading.Event().wait()
+        finally:
+            write_held.set()
 
     storage.CommonFileStorage.write_bytes = held_write
+
+    return write_held
 
 
 def main(args):
 
-    if "--hold-progress-write" in args:
-        hold_progress_writes()
+    write_held = hold_progress_writes() if "--hold-progress-write" in args else None
 
     launch.launch_cli(["--sys-config", args[0], "--job-config", args[1], "--dev-mode"])
+
+    if write_held is not None:
+        write_held.wait(timeout=30.0)
 
 
 if __name__ == "__main__":

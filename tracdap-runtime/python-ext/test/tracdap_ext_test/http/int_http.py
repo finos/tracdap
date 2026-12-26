@@ -13,12 +13,17 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+import http.client as hc
+import http.server
+import os
 import pathlib
+import shutil
+import ssl
+import subprocess
 import tempfile as temp
+import threading
 import typing as _tp
 import unittest
-
-import http.client as hc
 
 import tracdap.rt.api as trac
 import tracdap.rt.launch as launch
@@ -64,6 +69,7 @@ class HttpExtensionModel(trac.TracModel):
             http_test.request("GET", download_path)
 
             response = http_test.getresponse()
+            self.TEST_CASE.assertEqual(200, response.status)
             response_data = response.read()
             response_text = response_data.decode("utf-8")
             actual_first_line = response_text.splitlines()[0]
@@ -74,20 +80,97 @@ class HttpExtensionModel(trac.TracModel):
 
 class HttpExtensionTest(unittest.TestCase):
 
+    CERT_FILE = "http_test_cert.pem"
+    KEY_FILE = "http_test_key.pem"
+    DOWNLOAD_PATH = "/test/readme.md"
+    FIRST_LINE = "# TRAC HTTP extension test content"
+
+    _server_temp_dir: temp.TemporaryDirectory = None
+    _server: http.server.ThreadingHTTPServer = None
+    _server_thread: threading.Thread = None
+    _server_port: int = None
+    _cert_path: pathlib.Path = None
+
     @classmethod
     def setUpClass(cls) -> None:
         _log.configure_logging()
         _plugins.PluginManagerImpl.register_trac_extensions()
 
+        openssl_bin = shutil.which("openssl")
+        if openssl_bin is None:
+            if "CI" in os.environ:
+                raise RuntimeError("openssl is required to run HttpExtensionTest in CI")
+            raise unittest.SkipTest("openssl is required for local HTTPS test server")
+
+        cls._server_temp_dir = temp.TemporaryDirectory()
+        temp_path = pathlib.Path(cls._server_temp_dir.name)
+        cls._cert_path = temp_path.joinpath(cls.CERT_FILE)
+        key_path = temp_path.joinpath(cls.KEY_FILE)
+
+        subprocess.run([
+            openssl_bin, "req", "-new", "-newkey", "rsa:2048", "-days", "1",
+            "-nodes", "-x509", "-out", str(cls._cert_path), "-keyout", str(key_path),
+            "-subj", "/C=US/ST=State/L=City/O=Org/CN=localhost",
+            "-addext", "subjectAltName = DNS:localhost,IP:127.0.0.1",
+            "-addext", "keyUsage = keyEncipherment, dataEncipherment, digitalSignature",
+            "-addext", "extendedKeyUsage = serverAuth"
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        expected_path = cls.DOWNLOAD_PATH
+        body = f"{cls.FIRST_LINE}\nSecond line of test content\n".encode("utf-8")
+
+        class _TestHandler(http.server.BaseHTTPRequestHandler):
+
+            def do_GET(self):  # noqa
+                if self.path != expected_path:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):  # noqa
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TestHandler)
+        server.daemon_threads = True
+
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_context.load_cert_chain(str(cls._cert_path), str(key_path))
+        server.socket = ssl_context.wrap_socket(server.socket, server_side=True)
+
+        cls._server = server
+        cls._server_port = server.server_address[1]
+        cls._server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        cls._server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._server is not None:
+            cls._server.shutdown()
+            cls._server.server_close()
+            cls._server = None
+        if cls._server_thread is not None:
+            cls._server_thread.join(timeout=5)
+            cls._server_thread = None
+        if cls._server_temp_dir is not None:
+            cls._server_temp_dir.cleanup()
+            cls._server_temp_dir = None
+
     def setUp(self) -> None:
 
         self.temp_dir = temp.TemporaryDirectory()
+        shutil.copy(self._cert_path, self._config_path(self.CERT_FILE))
 
         HttpExtensionModel.TEST_CASE = self
 
         sys_config = _cfg.RuntimeConfig()
         sys_config.properties["storage.default.location"] = "storage_1"
         sys_config.properties["storage.default.format"] = "CSV"
+        sys_config.properties["network.ssl.caCertificates"] = self.CERT_FILE
 
         sys_config.resources["storage_1"] = meta.ResourceDefinition(
             resourceType=meta.ResourceType.INTERNAL_STORAGE,
@@ -98,13 +181,13 @@ class HttpExtensionTest(unittest.TestCase):
             resourceType=meta.ResourceType.EXTERNAL_SYSTEM,
             protocol="http",
             properties={
-                "host": "raw.githubusercontent.com",
-                "port": "443",
+                "host": "127.0.0.1",
+                "port": str(self._server_port),
                 "tls": "true"
             })
 
-        download_path = "/finos/tracdap/refs/heads/main/README.md"
-        first_line = "# ![TRAC: The modern model platform](doc/_images/tracmmp_horizontal_400.png)"
+        download_path = self.DOWNLOAD_PATH
+        first_line = self.FIRST_LINE
 
         job_config = _cfg.JobConfig(job=meta.JobDefinition(
             runModel=meta.RunModelJob(

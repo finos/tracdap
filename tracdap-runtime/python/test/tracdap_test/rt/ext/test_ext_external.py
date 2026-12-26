@@ -13,9 +13,11 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+import http.server
 import typing as _tp
 import pathlib
 import tempfile as temp
+import threading
 import unittest
 from http.client import HTTPConnection
 
@@ -74,6 +76,7 @@ class ExternalSystemModel(trac.TracModel):
             github_content.request("GET", download_path)
 
             response = github_content.getresponse()
+            self.TEST_CASE.assertEqual(200, response.status)
             response_data = response.read()
             response_text = response_data.decode("utf-8")
             actual_first_line = response_text.splitlines()[0]
@@ -85,11 +88,52 @@ class ExternalSystemModel(trac.TracModel):
 class ExtExternalSystemTest(unittest.TestCase):
 
     PLUGIN_PACKAGE = "tracdap_test.rt.ext.plugins"
+    DOWNLOAD_PATH = "/test/readme.md"
+    FIRST_LINE = "# TRAC external system test content"
+
+    _server: http.server.ThreadingHTTPServer = None
+    _server_thread: threading.Thread = None
+    _server_port: int = None
 
     @classmethod
     def setUpClass(cls) -> None:
         log.configure_logging()
         plugins.PluginManagerImpl.register_core_plugins()
+
+        expected_path = cls.DOWNLOAD_PATH
+        body = f"{cls.FIRST_LINE}\nSecond line of test content\n".encode("utf-8")
+
+        class _TestHandler(http.server.BaseHTTPRequestHandler):
+
+            def do_GET(self):  # noqa
+                if self.path != expected_path:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):  # noqa
+                pass
+
+        cls._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TestHandler)
+        cls._server.daemon_threads = True
+        cls._server_port = cls._server.server_address[1]
+        cls._server_thread = threading.Thread(target=cls._server.serve_forever, daemon=True)
+        cls._server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._server is not None:
+            cls._server.shutdown()
+            cls._server.server_close()
+            cls._server = None
+        if cls._server_thread is not None:
+            cls._server_thread.join(timeout=5)
+            cls._server_thread = None
 
     def setUp(self) -> None:
 
@@ -108,13 +152,13 @@ class ExtExternalSystemTest(unittest.TestCase):
             resourceType=meta.ResourceType.EXTERNAL_SYSTEM,
             protocol="test-ext-external",
             properties={
-                "scheme": "https",
-                "host": "raw.githubusercontent.com",
-                "port": "443"
+                "scheme": "http",
+                "host": "127.0.0.1",
+                "port": str(self._server_port)
             })
 
-        download_path = "/finos/tracdap/refs/heads/main/README.md"
-        first_line = "# ![TRAC: The modern model platform](doc/_images/tracmmp_horizontal_400.png)"
+        download_path = self.DOWNLOAD_PATH
+        first_line = self.FIRST_LINE
 
         job_config = cfg.JobConfig(job=meta.JobDefinition(
             runModel=meta.RunModelJob(
