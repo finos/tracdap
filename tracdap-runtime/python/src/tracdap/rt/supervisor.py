@@ -67,11 +67,15 @@ def _open_dir_unlocked(name, parent_fd=None, preserve_special=False):
                 raise
             os.chmod(name, mode, dir_fd=parent_fd)
         fd = os.open(name, flags, dir_fd=parent_fd)
-        fst = os.fstat(fd)
-        if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                os.close(fd)
+                return None
+            return fd
+        except BaseException:
             os.close(fd)
-            return None
-        return fd
+            raise
     except OSError:
         return None
     try:

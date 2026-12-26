@@ -341,9 +341,15 @@ class SupervisorTest(unittest.TestCase):
         while time.monotonic() < deadline:
             try:
                 os.kill(pid, 0)
-                time.sleep(0.02)
             except ProcessLookupError:
                 return
+            try:
+                stat_text = pathlib.Path(f"/proc/{pid}/stat").read_text()
+                if stat_text.rsplit(")", 1)[1].split()[0] == "Z":
+                    return
+            except OSError:
+                pass
+            time.sleep(0.02)
         self.fail(f"Process {pid} survived termination")
 
 
