@@ -58,7 +58,14 @@ def _open_dir_unlocked(name, parent_fd=None, preserve_special=False):
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             return None
         mode = (stat.S_IMODE(st.st_mode) & ~0o777) | 0o770 if preserve_special else 0o770
-        os.chmod(name, mode, dir_fd=parent_fd)
+        try:
+            os.chmod(name, mode, dir_fd=parent_fd, follow_symlinks=False)
+        except (NotImplementedError, OSError) as exc:
+            # Linux fchmodat rejects AT_SYMLINK_NOFOLLOW (ENOTSUP/EOPNOTSUPP);
+            # fallback still verifies (st_dev, st_ino) after O_NOFOLLOW open.
+            if isinstance(exc, OSError) and exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+            os.chmod(name, mode, dir_fd=parent_fd)
         fd = os.open(name, flags, dir_fd=parent_fd)
         fst = os.fstat(fd)
         if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
@@ -80,7 +87,7 @@ def _cleanup_dir(root_path):
     if not posixpath.isabs(root_path) or ".." in root_path.split("/"):
         return
     root_path = posixpath.normpath(root_path)
-    if root_path == "/":
+    if not root_path.strip("/"):
         return
     try:
         root_fd = _open_dir_unlocked(root_path, preserve_special=True)
@@ -91,19 +98,30 @@ def _cleanup_dir(root_path):
     stack = [(root_fd, None, None, None)]
     try:
         while stack:
-            dir_fd, parent_fd, name, it = stack[-1]
-            if it is None:
+            dir_fd, parent_fd, name, subdirs = stack[-1]
+            if subdirs is None:
+                subdirs = []
+                entries = []
                 try:
-                    it = os.scandir(dir_fd)
+                    with os.scandir(dir_fd) as it:
+                        for entry in it:
+                            try:
+                                is_subdir = not entry.is_symlink() and entry.is_dir(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            entries.append((entry.name, is_subdir))
                 except OSError:
-                    stack.pop()
-                    os.close(dir_fd)
-                    continue
-                stack[-1] = (dir_fd, parent_fd, name, it)
-            try:
-                entry = next(it)
-            except StopIteration:
-                it.close()
+                    pass
+                for entry_name, is_subdir in entries:
+                    if is_subdir:
+                        subdirs.append(entry_name)
+                    else:
+                        try:
+                            os.unlink(entry_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                stack[-1] = (dir_fd, parent_fd, name, subdirs)
+            if not subdirs:
                 stack.pop()
                 os.close(dir_fd)
                 if parent_fd is not None and name is not None:
@@ -112,32 +130,16 @@ def _cleanup_dir(root_path):
                     except OSError:
                         pass
                 continue
-            except OSError:
-                it.close()
-                stack.pop()
-                os.close(dir_fd)
-                continue
+            child_name = subdirs.pop()
             try:
-                is_subdir = not entry.is_symlink() and entry.is_dir(follow_symlinks=False)
+                child_fd = _open_dir_unlocked(child_name, parent_fd=dir_fd)
             except OSError:
-                continue
-            if is_subdir:
-                try:
-                    child_fd = _open_dir_unlocked(entry.name, parent_fd=dir_fd)
-                except OSError:
-                    child_fd = None
-                if child_fd is not None:
-                    stack.append((child_fd, dir_fd, entry.name, None))
-            else:
-                try:
-                    os.unlink(entry.name, dir_fd=dir_fd)
-                except OSError:
-                    pass
+                child_fd = None
+            if child_fd is not None:
+                stack.append((child_fd, dir_fd, child_name, None))
     finally:
         while stack:
-            dir_fd, _parent_fd, _name, it = stack.pop()
-            if it is not None:
-                it.close()
+            dir_fd, _parent_fd, _name, _subdirs = stack.pop()
             os.close(dir_fd)
 
 

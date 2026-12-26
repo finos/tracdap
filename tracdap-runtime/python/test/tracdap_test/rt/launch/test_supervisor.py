@@ -325,6 +325,9 @@ class SupervisorTest(unittest.TestCase):
                 os.path.join(scratch3, "..", "external"),
                 ".",
                 "..",
+                "/",
+                "//",
+                "//.",
             ):
                 rc = self._run_with_pipe(
                     [*prefix, "pass", "--scratch-dir", unsafe_path],
