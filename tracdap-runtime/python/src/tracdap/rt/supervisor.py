@@ -79,9 +79,9 @@ def _cleanup_dir(root_path):
     def _unlock_and_retry(_func, path, _exc):
         if path in retried or os.path.islink(path):
             return
-        retried.add(path)
         try:
             _chmod_nofollow(path, 0o770)
+            retried.add(path)
             if os.path.isdir(path) and not os.path.islink(path):
                 shutil.rmtree(path, **{rmtree_err_kw: _unlock_and_retry})
             else:
