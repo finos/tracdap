@@ -98,7 +98,6 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             BatchVolumeType.OUTPUT_VOLUME, PERMS_OUTPUT_VOLUME);
 
     private static final long STOP_EOF_GRACE_SECONDS = 9L;
-    private static final long DIRECT_EOF_GRACE_SECONDS = 2L;
     private static final long DIRECT_TERM_GRACE_SECONDS = 2L;
 
     private static final String BATCH_FAILED_MESSAGE = "Local batch terminated with non-zero exit code [%d]";
@@ -219,7 +218,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
             var batchDir = Path.of(batchState.getBatchDir());
             var volumeDir = batchDir.resolve(volumeName);
-            var targetPerms = volumePermissions(volumeType);
+            var targetPerms = VOLUME_PERMS.get(volumeType);
             Files.createDirectory(volumeDir, posixFileAttribute(batchDir, targetPerms));
             ensurePosixPermissions(volumeDir, targetPerms);
 
@@ -266,19 +265,8 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                 throw new ETracInternal("writeFile() called after process was started");
             }
 
-            var batchDir = Path.of(batchState.getBatchDir());
-            var volumeDir = batchDir.resolve(volumeName);
-            var filePath = resolveVolumePath(volumeDir, fileName, false);
-
-            if (filePath == null) {
-                var errorMsg = String.format(
-                        "Job [%s] requested file path escapes volume [%s]: [%s]",
-                        jobKey, volumeName, fileName);
-                log.error(errorMsg);
-                throw new EExecutorValidation(errorMsg);
-            }
-
-            checkVolumePath(jobKey, volumeDir, filePath, volumeName, fileName, false);
+            var volumeDir = Path.of(batchState.getBatchDir()).resolve(volumeName);
+            var filePath = resolveSafeVolumePath(jobKey, volumeDir, volumeName, fileName, false, false, true);
 
             try (var channel = Files.newByteChannel(
                     filePath, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
@@ -341,14 +329,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             pb.directory(batchDir.toFile());
 
             var env = pb.environment();
-            var kept = new LinkedHashMap<String, String>();
-            for (var entry : env.entrySet()) {
-                var key = entry.getKey();
-                if (envAllowlist.contains(IS_WINDOWS ? key.toUpperCase(Locale.ROOT) : key))
-                    kept.put(key, entry.getValue());
-            }
-            env.clear();
-            env.putAll(kept);
+            env.keySet().removeIf(k -> !envAllowlist.contains(k));
             env.put(VENV_ENV_VAR, tracRuntimeVenv.toString());
             env.putAll(batchConfig.getEnvironment());
 
@@ -409,7 +390,6 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                     }
                 }
                 finally {
-                    closeQuietly(process.getOutputStream());
                     closeQuietly(process.getInputStream());
                     closeQuietly(process.getErrorStream());
                 }
@@ -482,12 +462,8 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     public boolean hasOutputFile(String jobKey, LocalBatchState state, String volumeName, String fileName) {
 
         var volumeDir = requireOutputVolume(state, volumeName, "hasOutputFile", "readFile");
-        var target = resolveVolumePath(volumeDir, fileName, false);
-        if (target == null)
-            return false;
-
         try {
-            return checkVolumePath(jobKey, volumeDir, target, volumeName, fileName, true) != null;
+            return resolveSafeVolumePath(jobKey, volumeDir, volumeName, fileName, false, true, false) != null;
         }
         catch (EExecutorAccess e) {
             return false;
@@ -499,15 +475,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
         try {
             var volumeDir = requireOutputVolume(state, volumeName, "getOutputFile", "getOutputFile");
-            var target = resolveVolumePath(volumeDir, fileName, false);
-
-            if (target == null) {
-                throw accessDenied(String.format(
-                        "Executor read denied for [%s]: path is not a regular file within volume [%s]",
-                        fileName, volumeName));
-            }
-
-            var safePath = checkVolumePath(jobKey, volumeDir, target, volumeName, fileName, true);
+            var safePath = resolveSafeVolumePath(jobKey, volumeDir, volumeName, fileName, false, true, false);
             if (safePath == null)
                 throw new EExecutorFailure(String.format("Executor read failed for [%s]: File not found", fileName));
 
@@ -619,24 +587,17 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     }
 
     private Set<String> buildEnvAllowlist(Properties properties) {
-        var result = new LinkedHashSet<String>();
-        POSIX_ENV_ALLOWLIST.forEach(n -> result.add(IS_WINDOWS ? n.toUpperCase(Locale.ROOT) : n));
+        Set<String> result = IS_WINDOWS ? new TreeSet<>(String.CASE_INSENSITIVE_ORDER) : new HashSet<>();
+        result.addAll(POSIX_ENV_ALLOWLIST);
         if (IS_WINDOWS)
-            WINDOWS_ENV_ALLOWLIST.forEach(n -> result.add(n.toUpperCase(Locale.ROOT)));
+            result.addAll(WINDOWS_ENV_ALLOWLIST);
         var raw = properties.getProperty(CONFIG_ENV_PASS_THROUGH);
         if (raw != null && !raw.isBlank()) {
             for (var token : raw.strip().split("[\\s,]+"))
                 if (!token.isEmpty())
-                    result.add(IS_WINDOWS ? token.toUpperCase(Locale.ROOT) : token);
+                    result.add(token);
         }
         return Collections.unmodifiableSet(result);
-    }
-
-    private Set<PosixFilePermission> volumePermissions(BatchVolumeType volumeType) {
-        var perms = VOLUME_PERMS.get(volumeType);
-        if (perms == null)
-            throw new EUnexpected();
-        return perms;
     }
 
     private FileAttribute<?>[] posixFileAttribute(Path targetDir, Set<PosixFilePermission> perms) {
@@ -660,12 +621,6 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         }
         catch (UnsupportedOperationException e) {
             log.warn("Failed to apply POSIX permissions on [{}]: {}", path, e.getMessage());
-            return;
-        }
-        var actual = view.readAttributes().permissions();
-        if (!actual.equals(targetPerms)) {
-            log.warn("POSIX permissions on [{}] did not take effect (expected [{}], actual [{}]); filesystem may not enforce permissions",
-                    path, PosixFilePermissions.toString(targetPerms), PosixFilePermissions.toString(actual));
         }
     }
 
@@ -693,22 +648,14 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     // the calling thread for up to ~11s (STOP_EOF_GRACE_SECONDS + DIRECT_TERM_GRACE_SECONDS).
     private void stopProcess(String jobKey, Process process) {
         try {
-            if (!launchPrefix.isEmpty()) {
-                if (!process.waitFor(STOP_EOF_GRACE_SECONDS, TimeUnit.SECONDS)) {
-                    log.warn("Process for job [{}] did not exit within {}s after stdin EOF, attempting forced termination",
-                            jobKey, STOP_EOF_GRACE_SECONDS);
-                    process.destroyForcibly();
-                    if (!process.waitFor(DIRECT_TERM_GRACE_SECONDS, TimeUnit.SECONDS) && process.isAlive())
-                        log.warn("Process for job [{}] is still alive after forced termination attempt", jobKey);
-                }
-            }
-            else if (!process.waitFor(DIRECT_EOF_GRACE_SECONDS, TimeUnit.SECONDS)) {
+            var graceSeconds = launchPrefix.isEmpty() ? DIRECT_TERM_GRACE_SECONDS : STOP_EOF_GRACE_SECONDS;
+            if (launchPrefix.isEmpty())
                 process.destroy();
-                if (!process.waitFor(DIRECT_TERM_GRACE_SECONDS, TimeUnit.SECONDS)) {
-                    log.warn("Process for job [{}] did not exit after SIGTERM, forcibly terminating", jobKey);
-                    process.destroyForcibly();
-                    process.waitFor(DIRECT_TERM_GRACE_SECONDS, TimeUnit.SECONDS);
-                }
+            if (!process.waitFor(graceSeconds, TimeUnit.SECONDS)) {
+                log.warn("Process for job [{}] did not exit within {}s, attempting forced termination", jobKey, graceSeconds);
+                process.destroyForcibly();
+                if (!process.waitFor(DIRECT_TERM_GRACE_SECONDS, TimeUnit.SECONDS) && process.isAlive())
+                    log.warn("Process for job [{}] is still alive after forced termination attempt", jobKey);
             }
         }
         catch (InterruptedException e) {
@@ -723,99 +670,75 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         try { stream.close(); } catch (IOException e) { log.debug("Failed to close process stream: {}", e.getMessage()); }
     }
 
-    private Path resolveVolumePath(Path volumeDir, String pathArg, boolean allowVolumeRoot) {
-        if (pathArg == null)
-            return null;
-        if (allowVolumeRoot && pathArg.isEmpty())
-            return volumeDir.toAbsolutePath().normalize();
-        if (pathArg.isBlank())
-            return null;
-        final Path relativeName;
-        try {
-            relativeName = Path.of(pathArg);
-        }
-        catch (InvalidPathException e) {
-            return null;
-        }
-        if (relativeName.isAbsolute() || relativeName.getRoot() != null)
-            return null;
-        for (var component : relativeName)
-            if ("..".equals(component.toString()))
-                return null;
-        var normalizedVolume = volumeDir.toAbsolutePath().normalize();
-        var normalizedTarget = normalizedVolume.resolve(relativeName).normalize();
-        if (!normalizedTarget.startsWith(normalizedVolume) || (!allowVolumeRoot && normalizedTarget.equals(normalizedVolume)))
-            return null;
-        return normalizedTarget;
-    }
-
     private EExecutorAccess accessDenied(String message) {
         log.error(message);
         return new EExecutorAccess(message);
     }
 
-    private BasicFileAttributes readNoFollowAttrs(Path path, boolean allowMissing, String context) {
-        try {
-            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        }
-        catch (NoSuchFileException e) {
-            if (allowMissing)
+    private Path parseRelativeVolumePath(Path normalizedVolume, String pathArg, boolean allowVolumeRoot) {
+        if (pathArg == null || (!allowVolumeRoot && pathArg.isBlank()) || (!pathArg.isEmpty() && pathArg.isBlank()))
+            return null;
+        final Path rel;
+        try { rel = Path.of(pathArg); } catch (InvalidPathException e) { return null; }
+        if (rel.isAbsolute() || rel.getRoot() != null)
+            return null;
+        for (var c : rel)
+            if ("..".equals(c.toString()))
                 return null;
-            throw accessDenied(context + " does not exist");
-        }
-        catch (IOException e) {
-            log.error("{} is not accessible: {}", context, e.getMessage(), e);
-            throw new EExecutorAccess(context + " is not accessible", e);
-        }
+        var target = normalizedVolume.resolve(rel).normalize();
+        return (target.startsWith(normalizedVolume) && (allowVolumeRoot || !target.equals(normalizedVolume))) ? target : null;
     }
 
-    private Path checkVolumePath(
-            String jobKey, Path volumeDir, Path normalizedTarget,
-            String volumeName, String pathArg, boolean mustExist) {
+    private Path resolveSafeVolumePath(
+            String jobKey, Path volumeDir, String volumeName, String pathArg,
+            boolean allowVolumeRoot, boolean mustExist, boolean validationOnEscape) {
 
         var ctx = String.format("Job [%s] volume [%s] path [%s]", jobKey, volumeName, pathArg);
-        var volAttrs = readNoFollowAttrs(volumeDir, mustExist, ctx);
-        if (volAttrs == null)
-            return null;
-        if (volAttrs.isSymbolicLink() || !volAttrs.isDirectory())
-            throw accessDenied(ctx + ": volume is not a regular directory");
-
         var normalizedVolume = volumeDir.toAbsolutePath().normalize();
-        var deepestExisting = normalizedVolume;
-        BasicFileAttributes targetAttrs = null;
-
-        if (!normalizedTarget.equals(normalizedVolume)) {
-            var current = normalizedVolume;
-            for (var component : normalizedVolume.relativize(normalizedTarget)) {
-                current = current.resolve(component);
-                var attrs = readNoFollowAttrs(current, true, ctx);
-                if (attrs == null) {
-                    if (mustExist)
-                        return null;
-                    break;
-                }
-                if (attrs.isSymbolicLink())
-                    throw accessDenied(ctx + ": traverses symbolic link");
-                deepestExisting = current;
-                targetAttrs = attrs;
-            }
+        var target = parseRelativeVolumePath(normalizedVolume, pathArg, allowVolumeRoot);
+        if (target == null) {
+            var msg = ctx + ": path escapes volume";
+            log.error(msg);
+            throw validationOnEscape ? new EExecutorValidation(msg) : new EExecutorAccess(msg);
         }
-
-        if (mustExist && (targetAttrs == null || !targetAttrs.isRegularFile()))
-            throw accessDenied(ctx + ": not a regular file");
 
         try {
-            var realVolume = normalizedVolume.toRealPath();
-            var realExisting = deepestExisting.toRealPath();
-            if (!realExisting.startsWith(realVolume) || (mustExist && realExisting.equals(realVolume)))
-                throw accessDenied(ctx + ": escapes canonical volume");
+            var volAttrs = Files.readAttributes(normalizedVolume, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (volAttrs.isSymbolicLink() || volAttrs.isOther() || !volAttrs.isDirectory())
+                throw accessDenied(ctx + ": volume is not a regular directory");
+
+            BasicFileAttributes targetAttrs = null;
+            if (!target.equals(normalizedVolume)) {
+                var current = normalizedVolume;
+                for (var component : normalizedVolume.relativize(target)) {
+                    current = current.resolve(component);
+                    try {
+                        targetAttrs = Files.readAttributes(current, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    }
+                    catch (NoSuchFileException e) {
+                        if (mustExist)
+                            return null;
+                        break;
+                    }
+                    if (targetAttrs.isSymbolicLink() || targetAttrs.isOther())
+                        throw accessDenied(ctx + ": traverses symbolic link");
+                }
+            }
+
+            if (mustExist && (targetAttrs == null || !targetAttrs.isRegularFile()))
+                throw accessDenied(ctx + ": not a regular file");
+
+            return target;
+        }
+        catch (NoSuchFileException e) {
+            if (mustExist)
+                return null;
+            throw accessDenied(ctx + ": volume does not exist");
         }
         catch (IOException e) {
-            log.error("{}: failed to resolve canonical path: {}", ctx, e.getMessage(), e);
-            throw new EExecutorAccess(ctx + ": failed to resolve canonical path", e);
+            log.error("{} is not accessible: {}", ctx, e.getMessage(), e);
+            throw new EExecutorAccess(ctx + " is not accessible", e);
         }
-
-        return normalizedTarget;
     }
 
     private String lookupBatchUser() {
@@ -880,19 +803,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                 }
 
                 var volumeDir = batchDir.resolve(volume);
-                var resolved = resolveVolumePath(volumeDir, arg.getPathArg(), allowVolumeRoot);
-
-                if (resolved == null) {
-                    var errorMsg = String.format(
-                            "Requested launch arg path escapes volume [%s]: [%s]",
-                            volume, arg.getPathArg());
-                    log.error(errorMsg);
-                    throw new EExecutorValidation(errorMsg);
-                }
-
-                checkVolumePath(jobKey, volumeDir, resolved, volume, arg.getPathArg(), false);
-
-                return resolved.toString();
+                return resolveSafeVolumePath(jobKey, volumeDir, volume, arg.getPathArg(), allowVolumeRoot, false, true).toString();
 
             default:
 
