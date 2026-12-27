@@ -40,6 +40,10 @@ public abstract class JobCacheTestSuite {
 
     public static final Duration TICKET_TIMEOUT = Duration.ofSeconds(5);
 
+    private static final Duration EXPIRED_TICKET_TIMEOUT = Duration.ofMillis(50);
+    private static final Duration UNCLOSED_TICKET_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration EXPIRY_WAIT_BUFFER = Duration.ofMillis(50);
+
     // To use the test suite, create the cache instance in a @BeforeAll method
     protected static IJobCache<DummyState> cache;
 
@@ -434,8 +438,8 @@ public abstract class JobCacheTestSuite {
         // Open a ticket and do nothing with it
         // The ticket should expire even if it is not explicitly closed
 
-        var ticket1 = cache.openNewTicket(key, Duration.ofMillis(50));
-        Thread.sleep(100);
+        var ticket1 = cache.openNewTicket(key, EXPIRED_TICKET_TIMEOUT);
+        waitForExpiry(ticket1);
         Assertions.assertTrue(ticket1.expiry().isBefore(Instant.now()));
 
         // The entry was not created, so getting a regular ticket should not be possible
@@ -473,10 +477,10 @@ public abstract class JobCacheTestSuite {
         // Open a ticket and do nothing with it
         // The ticket should expire even if it is not explicitly closed
 
-        var ticket1 = cache.openNewTicket(key, Duration.ofMillis(250));
+        var ticket1 = cache.openNewTicket(key, UNCLOSED_TICKET_TIMEOUT);
         cache.createEntry(ticket1, status, value);
 
-        Thread.sleep(300);
+        waitForExpiry(ticket1);
 
         var entry = cache.queryKey(key);
         Assertions.assertTrue(entry.isPresent());
@@ -770,8 +774,8 @@ public abstract class JobCacheTestSuite {
 
         // Open a ticket on the new entry and let it time out
 
-        var unusedTicket = cache.openTicket(key, revision, Duration.ofMillis(50));
-        Thread.sleep(100);
+        var unusedTicket = cache.openTicket(key, revision, EXPIRED_TICKET_TIMEOUT);
+        waitForExpiry(unusedTicket);
         Assertions.assertTrue(unusedTicket.expiry().isBefore(Instant.now()));
 
         // Now perform a regular update - it should be fine to grant a new ticket now
@@ -827,7 +831,7 @@ public abstract class JobCacheTestSuite {
 
         // Open a ticket that will not be closed
 
-        var unclosedTicket = cache.openTicket(key, revision, Duration.ofMillis(250));
+        var unclosedTicket = cache.openTicket(key, revision, UNCLOSED_TICKET_TIMEOUT);
 
         // Now perform a regular update - it should be fine to grant a new ticket now
 
@@ -840,7 +844,7 @@ public abstract class JobCacheTestSuite {
 
         // Now let the ticket expire
 
-        Thread.sleep(300);
+        waitForExpiry(unclosedTicket);
 
         // Looking up the entry, the new revision should be available
 
@@ -979,8 +983,8 @@ public abstract class JobCacheTestSuite {
 
         // Open a ticket it and let it time out without doing anything
 
-        var ticket = cache.openTicket(key, revision, Duration.ofMillis(50));
-        Thread.sleep(100);
+        var ticket = cache.openTicket(key, revision, EXPIRED_TICKET_TIMEOUT);
+        waitForExpiry(ticket);
 
         // It should not be possible to use the ticket
 
@@ -1189,10 +1193,10 @@ public abstract class JobCacheTestSuite {
         value.intVar = 42;
         value.stringVar = "the droids you're looking for";
 
-        try (var ticket = cache.openNewTicket(key, Duration.ofMillis(50))) {
+        try (var ticket = cache.openNewTicket(key, EXPIRED_TICKET_TIMEOUT)) {
 
             // Wait for ticket to expire
-            Thread.sleep(51);
+            waitForExpiry(ticket);
 
             Assertions.assertThrows(ECacheTicket.class, () -> cache.createEntry(ticket, status, value));
         }
@@ -1507,10 +1511,10 @@ public abstract class JobCacheTestSuite {
             revision = cache.createEntry(ticket, status, value);
         }
 
-        try (var ticket = cache.openTicket(key, revision, Duration.ofMillis(50))) {
+        try (var ticket = cache.openTicket(key, revision, EXPIRED_TICKET_TIMEOUT)) {
 
             // Wait for ticket to expire
-            Thread.sleep(51);
+            waitForExpiry(ticket);
 
             Assertions.assertThrows(ECacheTicket.class, () -> cache.readEntry(ticket));
         }
@@ -1525,12 +1529,11 @@ public abstract class JobCacheTestSuite {
         value.intVar = 42;
         value.stringVar = "the droids you're looking for";
 
-        var ticketDuration = Duration.ofMillis(250);
-        var ticket = cache.openNewTicket(key, ticketDuration);
+        var ticket = cache.openNewTicket(key, UNCLOSED_TICKET_TIMEOUT);
 
         var revision = cache.createEntry(ticket, status, value);
 
-        Thread.sleep(ticketDuration.toMillis() + 1);
+        waitForExpiry(ticket);
 
         // Query the entry without closing the ticket - should still be fine
 
@@ -1837,10 +1840,10 @@ public abstract class JobCacheTestSuite {
         value2.intVar = 43;
         value2.stringVar = "move along";
 
-        try (var ticket = cache.openTicket(key, revision, Duration.ofMillis(50))) {
+        try (var ticket = cache.openTicket(key, revision, EXPIRED_TICKET_TIMEOUT)) {
 
             // Wait for ticket to expire
-            Thread.sleep(51);
+            waitForExpiry(ticket);
 
             Assertions.assertThrows(ECacheTicket.class, () -> cache.updateEntry(ticket, status2, value2));
         }
@@ -1861,8 +1864,7 @@ public abstract class JobCacheTestSuite {
             revision = cache.createEntry(ticket, status, value);
         }
 
-        var ticketDuration = Duration.ofMillis(250);
-        var ticket = cache.openTicket(key, revision, ticketDuration);
+        var ticket = cache.openTicket(key, revision, UNCLOSED_TICKET_TIMEOUT);
 
         var status2 = "status2";
         var value2 = new DummyState();
@@ -1871,7 +1873,7 @@ public abstract class JobCacheTestSuite {
 
         var revision2 = cache.updateEntry(ticket, status2, value2);
 
-        Thread.sleep(ticketDuration.toMillis() + 1);
+        waitForExpiry(ticket);
 
         // Query the entry without closing the ticket - should still be fine
 
@@ -2131,10 +2133,10 @@ public abstract class JobCacheTestSuite {
             revision = cache.createEntry(ticket, status, value);
         }
 
-        try (var ticket = cache.openTicket(key, revision, Duration.ofMillis(50))) {
+        try (var ticket = cache.openTicket(key, revision, EXPIRED_TICKET_TIMEOUT)) {
 
             // Wait for ticket to expire
-            Thread.sleep(51);
+            waitForExpiry(ticket);
 
             Assertions.assertThrows(ECacheTicket.class, () -> cache.deleteEntry(ticket));
         }
@@ -2155,12 +2157,11 @@ public abstract class JobCacheTestSuite {
             revision = cache.createEntry(ticket, status, value);
         }
 
-        var ticketDuration = Duration.ofMillis(250);
-        var ticket = cache.openTicket(key, revision, ticketDuration);
+        var ticket = cache.openTicket(key, revision, UNCLOSED_TICKET_TIMEOUT);
 
         cache.deleteEntry(ticket);
 
-        Thread.sleep(ticketDuration.toMillis() + 1);
+        waitForExpiry(ticket);
 
         // Query the entry without closing the ticket - should still be fine
 
@@ -2180,6 +2181,21 @@ public abstract class JobCacheTestSuite {
     // HELPERS AND EXTRAS
     // -----------------------------------------------------------------------------------------------------------------
 
+
+    private static void waitForExpiry(CacheTicket ticket) throws InterruptedException {
+
+        Assertions.assertFalse(ticket.missing(), "Expected a granted ticket before waiting for expiry");
+        Assertions.assertNotEquals(Instant.MAX, ticket.expiry(), "Ticket has no expiry");
+
+        var target = ticket.expiry().plus(EXPIRY_WAIT_BUFFER);
+
+        while (true) {
+            var remaining = Duration.between(Instant.now(), target);
+            if (remaining.isZero() || remaining.isNegative())
+                break;
+            Thread.sleep(Math.max(1L, remaining.toMillis()));
+        }
+    }
 
     private String newKey() {
         return UuidFactory.DEFAULT.allocate().toString();
