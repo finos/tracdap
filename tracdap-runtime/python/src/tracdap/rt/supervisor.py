@@ -40,8 +40,7 @@ def _parse_scratch_args(args):
         if arg == "--scratch-dir-persist":
             persist = True
         elif arg == "--scratch-dir" and i + 1 < len(args):
-            scratch_dir = args[i + 1]
-            i += 1
+            scratch_dir, i = args[i + 1], i + 1
         elif arg.startswith("--scratch-dir="):
             scratch_dir = arg.split("=", 1)[1]
         i += 1
@@ -74,7 +73,7 @@ def _cleanup_dir(root_path):
         return
 
     retried = set()
-    rmtree_err_kw = "onexc" if sys.version_info >= (3, 12) else "onerror"
+    err_kw = "onexc" if sys.version_info >= (3, 12) else "onerror"
 
     def _unlock_and_retry(_func, path, _exc):
         if path in retried or os.path.islink(path):
@@ -83,7 +82,7 @@ def _cleanup_dir(root_path):
             _chmod_nofollow(path, 0o770)
             retried.add(path)
             if os.path.isdir(path) and not os.path.islink(path):
-                shutil.rmtree(path, **{rmtree_err_kw: _unlock_and_retry})
+                shutil.rmtree(path, **{err_kw: _unlock_and_retry})
             else:
                 os.unlink(path)
         except OSError:
@@ -92,7 +91,7 @@ def _cleanup_dir(root_path):
     for entry in entries:
         try:
             if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path, **{rmtree_err_kw: _unlock_and_retry})
+                shutil.rmtree(entry.path, **{err_kw: _unlock_and_retry})
             else:
                 os.unlink(entry.path)
         except OSError:
@@ -131,13 +130,10 @@ def _terminate_pgid(proc, grace_seconds):
         time.sleep(0.02)
 
 
-def _validate_command(args, allowed_prefix=None):
+def _validate_command(args):
     """Sanity-check command shape for trusted caller (trac_platform -> trac_runtime privilege drop)."""
     if args and args[0] == "--":
         args = args[1:]
-    if allowed_prefix is not None:
-        prefix = tuple(allowed_prefix)
-        return (list(args), args[len(prefix):]) if tuple(args[:len(prefix)]) == prefix else (None, None)
     if (
         len(args) < 3
         or not posixpath.isabs(args[0])
@@ -148,37 +144,36 @@ def _validate_command(args, allowed_prefix=None):
     return list(args), args[3:]
 
 
-def _stdin_closed(stdin_fd, mask):
+def _stdin_closed(mask):
     if mask & select.POLLIN:
         try:
-            return os.read(stdin_fd, 4096) == b""
+            return os.read(0, 4096) == b""
         except OSError as exc:
             return exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR)
     return bool(mask & (select.POLLHUP | select.POLLERR | select.POLLNVAL))
 
 
-def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd=0):
+def main(argv=None):
     if os.name != "posix":
         sys.stderr.write("trac-job-launch: POSIX operating system required\n")
         return 126
 
-    os.umask(0o007)
-    cmd, extra_args = _validate_command(sys.argv[1:] if argv is None else list(argv), allowed_prefix=allowed_prefix)
+    cmd, extra_args = _validate_command(sys.argv[1:] if argv is None else list(argv))
     if cmd is None:
         sys.stderr.write("trac-job-launch: disallowed command\n")
         return 126
 
+    os.umask(0o007)
     scratch_dir, persist = _parse_scratch_args(extra_args)
     stop_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-    pipe_r = pipe_w = prev_wakeup = proc = stop_signal = None
-    prev_handlers = {}
+    pipe_r = pipe_w = proc = stop_signal = None
     terminated = False
 
     try:
         pipe_r, pipe_w = os.pipe()
         os.set_blocking(pipe_r, False)
         os.set_blocking(pipe_w, False)
-        prev_wakeup = signal.set_wakeup_fd(pipe_w, warn_on_full_buffer=False)
+        signal.set_wakeup_fd(pipe_w, warn_on_full_buffer=False)
 
         def _on_signal(signum, _frame):
             nonlocal stop_signal
@@ -186,7 +181,7 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
                 stop_signal = signum
 
         for sig in (signal.SIGCHLD, *stop_signals):
-            prev_handlers[sig] = signal.signal(sig, _on_signal)
+            signal.signal(sig, _on_signal)
 
         if stop_signal is not None:
             return 128 + stop_signal
@@ -199,11 +194,11 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
 
         poller = select.poll()
         poller.register(pipe_r, select.POLLIN)
-        poller.register(stdin_fd, select.POLLIN)
+        poller.register(0, select.POLLIN)
 
         while proc.poll() is None:
             if stop_signal is not None:
-                _terminate_pgid(proc, term_grace)
+                _terminate_pgid(proc, TERM_GRACE_SECONDS)
                 terminated = True
                 break
             try:
@@ -218,40 +213,30 @@ def main(argv=None, allowed_prefix=None, term_grace=TERM_GRACE_SECONDS, stdin_fd
                             pass
                     except OSError:
                         pass
-                elif fd == stdin_fd and _stdin_closed(stdin_fd, mask):
+                elif fd == 0 and _stdin_closed(mask):
                     stdin_eof = True
             if proc.poll() is not None:
                 break
             if stop_signal is not None or stdin_eof:
-                _terminate_pgid(proc, term_grace)
+                _terminate_pgid(proc, TERM_GRACE_SECONDS)
                 terminated = True
                 break
 
         rc = proc.wait()
         if not terminated and _pgid_alive(proc.pid):
-            _terminate_pgid(proc, term_grace)
+            _terminate_pgid(proc, TERM_GRACE_SECONDS)
             terminated = True
         return rc if rc >= 0 else 128 + (-rc)
     finally:
-        try:
-            for sig in stop_signals:
-                if sig in prev_handlers:
-                    signal.signal(sig, signal.SIG_IGN)
-            if signal.SIGCHLD in prev_handlers:
-                signal.signal(signal.SIGCHLD, prev_handlers[signal.SIGCHLD])
-            if prev_wakeup is not None:
-                signal.set_wakeup_fd(prev_wakeup)
-            if proc is not None and not terminated and (proc.poll() is None or _pgid_alive(proc.pid)):
-                _terminate_pgid(proc, term_grace)
-            for fd in (pipe_r, pipe_w):
-                if fd is not None:
-                    os.close(fd)
-            if scratch_dir and not persist:
-                _cleanup_dir(scratch_dir)
-        finally:
-            for sig in stop_signals:
-                if sig in prev_handlers:
-                    signal.signal(sig, prev_handlers[sig])
+        for sig in stop_signals:
+            signal.signal(sig, signal.SIG_IGN)
+        if proc is not None and not terminated and (proc.poll() is None or _pgid_alive(proc.pid)):
+            _terminate_pgid(proc, TERM_GRACE_SECONDS)
+        for fd in (pipe_r, pipe_w):
+            if fd is not None:
+                os.close(fd)
+        if scratch_dir and not persist:
+            _cleanup_dir(scratch_dir)
 
 
 if __name__ == "__main__":
