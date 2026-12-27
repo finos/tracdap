@@ -38,6 +38,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -50,7 +51,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
     /**
      * Optional whitespace-separated command prefix prepended before the batch command
-     * (for example, {@code /usr/bin/sudo -n -u trac_runtime -g trac -- /opt/trac/runtime/bin/trac-job-launch}).
+     * (for example, {@code /usr/bin/sudo -n -u trac_runtime -g trac /opt/trac/runtime/trac-default/bin/trac-job-launch --}).
      * Blank or unset values are treated as unset.
      */
     public static final String CONFIG_LAUNCH_PREFIX = "launchPrefix";
@@ -59,6 +60,10 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
      * Optional whitespace- or comma-separated list of additional environment variable names
      * copied from the orchestrator environment into the batch process when set.
      * Blank or unset values pass no additional variables.
+     * <p>
+     * Intended for test environments only: any listed variable is passed directly into model
+     * processes, so this setting must never include platform secrets (such as {@code TRAC_SECRET_KEY},
+     * database credentials, or cloud credentials).
      */
     public static final String CONFIG_ENV_PASS_THROUGH = "envPassThrough";
 
@@ -108,6 +113,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
     private final Map<Long, Process> processMap = new HashMap<>();
     private final Set<Long> completionLog = new HashSet<>();
+    private final AtomicBoolean posixUnsupportedLogged = new AtomicBoolean(false);
 
     public LocalBatchExecutor(Properties properties) {
 
@@ -686,15 +692,38 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     private void ensurePosixPermissions(Path path, Set<PosixFilePermission> targetPerms) throws IOException {
 
         var view = Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-        if (view == null)
+        if (view == null) {
+            if (posixUnsupportedLogged.compareAndSet(false, true)) {
+                log.warn("POSIX file permissions are not supported for [{}]; sandbox filesystem isolation will not be enforced", path);
+            }
             return;
+        }
 
         var attrs = view.readAttributes();
-        if (!attrs.isSymbolicLink() && !attrs.permissions().equals(targetPerms)) {
-            view.setPermissions(targetPerms);
+        if (attrs.isSymbolicLink())
+            return;
+
+        if (!attrs.permissions().equals(targetPerms)) {
+            try {
+                view.setPermissions(targetPerms);
+            }
+            catch (UnsupportedOperationException e) {
+                log.warn("Failed to apply POSIX permissions on [{}]: {}", path, e.getMessage());
+                return;
+            }
+
+            var actual = view.readAttributes().permissions();
+            if (!actual.equals(targetPerms)) {
+                log.warn("POSIX permissions on [{}] did not take effect (expected [{}], actual [{}]); filesystem may not enforce permissions",
+                        path, PosixFilePermissions.toString(targetPerms), PosixFilePermissions.toString(actual));
+            }
         }
     }
 
+    // Accepted risk: Files.walkFileTree runs as the orchestrator user over scratch/. Tightening
+    // batchDir to 0700 first blocks external traversal, though a process that escaped termination
+    // (e.g. via setsid) while holding an open cwd inside scratch/ could still race to swap a
+    // subdirectory for a symlink; kernel-level PID/namespace isolation is out of scope here.
     private void deleteBatchDir(Path batchDir) {
 
         try {
@@ -752,6 +781,8 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         }
     }
 
+    // Note: with launchPrefix configured, forced cleanup of a still-running job can block
+    // the calling thread for up to ~11s (STOP_EOF_GRACE_SECONDS + DIRECT_TERM_GRACE_SECONDS).
     private void stopProcess(String jobKey, Process process) {
 
         try {
