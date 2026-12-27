@@ -57,8 +57,7 @@ class SupervisorTest(unittest.TestCase):
                     w_closed = True
                     os.close(w_fd)
 
-        errors = []
-        t = None
+        errors, t = [], None
         if on_ready is not None:
             def _worker():
                 try:
@@ -69,12 +68,7 @@ class SupervisorTest(unittest.TestCase):
             t = threading.Thread(target=_worker, daemon=True)
             t.start()
         try:
-            rc = supervisor.main(
-                argv=argv,
-                allowed_prefix=allowed_prefix,
-                term_grace=term_grace,
-                stdin_fd=r_fd,
-            )
+            rc = supervisor.main(argv=argv, allowed_prefix=allowed_prefix, term_grace=term_grace, stdin_fd=r_fd)
             if t is not None:
                 t.join(timeout=5.0)
                 self.assertFalse(t.is_alive(), "on_ready thread did not finish")
@@ -84,6 +78,35 @@ class SupervisorTest(unittest.TestCase):
         finally:
             close_stdin()
             os.close(r_fd)
+
+    def _run_grandchild_case(self, direct_sigterm, trigger=None, term_grace=0.3):
+        with tempfile.TemporaryDirectory() as tmp:
+            gc_ready = os.path.join(tmp, "gc_ready")
+            ready = os.path.join(tmp, "ready")
+            pid_file = os.path.join(tmp, "grandchild.pid")
+            gc_code = (
+                f"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"open({gc_ready!r}, 'w').write('ok'); time.sleep(60)"
+            )
+            if trigger is None:
+                body = (
+                    f"d = time.monotonic() + 5.0\n"
+                    f"while not os.path.exists({gc_ready!r}) and time.monotonic() < d: time.sleep(0.02)\n"
+                    f"sys.exit(0)"
+                )
+            else:
+                body = f"signal.signal(signal.SIGTERM, {direct_sigterm}); open({ready!r}, 'w').write('ok'); time.sleep(60)"
+            code = (
+                f"import os, signal, subprocess, sys, time\n"
+                f"gc = subprocess.Popen([sys.executable, '-c', {gc_code!r}])\n"
+                f"open({pid_file!r}, 'w').write(str(gc.pid))\n"
+                f"{body}"
+            )
+            on_ready = (lambda close: (_wait_file(ready), _wait_file(gc_ready), trigger(close))) if trigger else None
+            prefix = (sys.executable, "-c")
+            rc = self._run_with_pipe([*prefix, code], allowed_prefix=prefix, term_grace=term_grace, on_ready=on_ready)
+            self._assert_pid_exited(int(pathlib.Path(pid_file).read_text().strip()))
+            return rc
 
     def test_validate_command_and_scratch_parsing(self):
         cmd, extra = supervisor._validate_command(
@@ -98,178 +121,50 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual("/usr/bin/python3.12", cmd2[0])
         self.assertEqual(("/tmp/s2", True), supervisor._parse_scratch_args(extra2))
 
-        for bad_argv in (
-            [],
-            ["/bin/sh", "-c", "id"],
-            ["/bin/sh", "-m", "tracdap.rt.launch"],
-            ["/tmp/evil", "-m", "tracdap.rt.launch"],
-            ["python3", "-m", "tracdap.rt.launch"],
-            ["/custom/venv/bin/python", "-c", "print(1)"],
-            ["", "-m", "tracdap.rt.launch"],
+        for bad in (
+            [], ["/bin/sh", "-c", "id"], ["/bin/sh", "-m", "tracdap.rt.launch"],
+            ["/tmp/evil", "-m", "tracdap.rt.launch"], ["python3", "-m", "tracdap.rt.launch"],
+            ["/custom/venv/bin/python", "-c", "print(1)"], ["", "-m", "tracdap.rt.launch"],
             ["/custom/venv/bin/python", "-m", "other.mod"],
         ):
-            self.assertEqual((None, None), supervisor._validate_command(bad_argv))
+            self.assertEqual((None, None), supervisor._validate_command(bad))
 
     @unittest.skipIf(os.name != "posix", "POSIX-only supervisor")
     def test_rejects_disallowed_commands(self):
-        for bad_argv in (
-            [],
-            ["/bin/sh", "-c", "id"],
-            ["/bin/sh", "-m", "tracdap.rt.launch"],
-            ["python3", "-m", "tracdap.rt.launch"],
-            ["/usr/bin/python3", "-c", "print(1)"],
+        for bad in (
+            [], ["/bin/sh", "-c", "id"], ["/bin/sh", "-m", "tracdap.rt.launch"],
+            ["python3", "-m", "tracdap.rt.launch"], ["/usr/bin/python3", "-c", "print(1)"],
             ["/usr/bin/python3", "-m", "other.mod"],
         ):
-            self.assertEqual(126, supervisor.main(argv=bad_argv))
+            self.assertEqual(126, supervisor.main(argv=bad))
 
     @unittest.skipIf(os.name != "posix", "POSIX-only supervisor")
     def test_umask_and_normal_exit_code(self):
         with tempfile.TemporaryDirectory() as tmp:
-            created_file = os.path.join(tmp, "out.txt")
-            created_dir = os.path.join(tmp, "subdir")
-            code = (
-                "import os, sys; "
-                f"os.mkdir({created_dir!r}); "
-                f"open({created_file!r}, 'w').write('ok'); "
-                "sys.exit(7)"
-            )
+            f, d = os.path.join(tmp, "out.txt"), os.path.join(tmp, "subdir")
+            code = f"import os, sys; os.mkdir({d!r}); open({f!r}, 'w').write('ok'); sys.exit(7)"
             prefix = (sys.executable, "-c")
-            rc = self._run_with_pipe([*prefix, code], allowed_prefix=prefix)
-            self.assertEqual(7, rc)
-            self.assertEqual(0o770, stat.S_IMODE(os.stat(created_dir).st_mode) & 0o777)
-            self.assertEqual(0o660, stat.S_IMODE(os.stat(created_file).st_mode) & 0o777)
+            self.assertEqual(7, self._run_with_pipe([*prefix, code], allowed_prefix=prefix))
+            self.assertEqual(0o770, stat.S_IMODE(os.stat(d).st_mode) & 0o777)
+            self.assertEqual(0o660, stat.S_IMODE(os.stat(f).st_mode) & 0o777)
 
     @unittest.skipIf(os.name != "posix", "POSIX-only supervisor")
     def test_stdin_eof_terminates_process_group_and_escalates_sigkill(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            gc_ready = os.path.join(tmp, "gc_ready")
-            ready = os.path.join(tmp, "ready")
-            child_pid_file = os.path.join(tmp, "grandchild.pid")
-            gc_code = (
-                "import signal, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"open({gc_ready!r}, 'w').write('ok'); "
-                "time.sleep(60)"
-            )
-            code = (
-                "import os, signal, subprocess, sys, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"gc = subprocess.Popen([sys.executable, '-c', {gc_code!r}]); "
-                f"open({child_pid_file!r}, 'w').write(str(gc.pid)); "
-                f"open({ready!r}, 'w').write('ok'); "
-                "time.sleep(60)"
-            )
-            prefix = (sys.executable, "-c")
-
-            def _close_after_ready(close_stdin):
-                _wait_file(ready)
-                _wait_file(gc_ready)
-                close_stdin()
-
-            rc = self._run_with_pipe(
-                [*prefix, code],
-                allowed_prefix=prefix,
-                term_grace=0.3,
-                on_ready=_close_after_ready,
-            )
-            self.assertEqual(128 + 9, rc)
-            self._assert_pid_exited(int(pathlib.Path(child_pid_file).read_text().strip()))
+        self.assertEqual(128 + 9, self._run_grandchild_case("signal.SIG_IGN", trigger=lambda close: close()))
 
     @unittest.skipIf(os.name != "posix", "POSIX-only supervisor")
     def test_sigterm_terminates_process_group(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            gc_ready = os.path.join(tmp, "gc_ready")
-            ready = os.path.join(tmp, "ready")
-            child_pid_file = os.path.join(tmp, "grandchild.pid")
-            gc_code = (
-                "import signal, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"open({gc_ready!r}, 'w').write('ok'); "
-                "time.sleep(60)"
-            )
-            code = (
-                "import signal, subprocess, sys, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"gc = subprocess.Popen([sys.executable, '-c', {gc_code!r}]); "
-                f"open({child_pid_file!r}, 'w').write(str(gc.pid)); "
-                f"open({ready!r}, 'w').write('ok'); "
-                "time.sleep(60)"
-            )
-            prefix = (sys.executable, "-c")
-
-            def _send_sigterm(_close_stdin):
-                _wait_file(ready)
-                _wait_file(gc_ready)
-                os.kill(os.getpid(), signal.SIGTERM)
-
-            rc = self._run_with_pipe(
-                [*prefix, code],
-                allowed_prefix=prefix,
-                term_grace=0.3,
-                on_ready=_send_sigterm,
-            )
-            self.assertEqual(128 + 9, rc)
-            self._assert_pid_exited(int(pathlib.Path(child_pid_file).read_text().strip()))
+        rc = self._run_grandchild_case("signal.SIG_IGN", trigger=lambda _: os.kill(os.getpid(), signal.SIGTERM))
+        self.assertEqual(128 + 9, rc)
 
     @unittest.skipIf(os.name != "posix", "POSIX-only supervisor")
     def test_stdin_eof_kills_grandchild_when_direct_child_exits_on_sigterm(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            gc_ready = os.path.join(tmp, "gc_ready")
-            ready = os.path.join(tmp, "ready")
-            child_pid_file = os.path.join(tmp, "grandchild.pid")
-            gc_code = (
-                "import signal, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"open({gc_ready!r}, 'w').write('ok'); "
-                "time.sleep(60)"
-            )
-            code = (
-                "import signal, subprocess, sys, time; "
-                f"gc = subprocess.Popen([sys.executable, '-c', {gc_code!r}]); "
-                f"open({child_pid_file!r}, 'w').write(str(gc.pid)); "
-                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
-                f"open({ready!r}, 'w').write('ok'); "
-                "time.sleep(60)"
-            )
-            prefix = (sys.executable, "-c")
-
-            def _close_after_ready(close_stdin):
-                _wait_file(ready)
-                _wait_file(gc_ready)
-                close_stdin()
-
-            rc = self._run_with_pipe(
-                [*prefix, code],
-                allowed_prefix=prefix,
-                term_grace=1.5,
-                on_ready=_close_after_ready,
-            )
-            self.assertEqual(0, rc)
-            self._assert_pid_exited(int(pathlib.Path(child_pid_file).read_text().strip()))
+        rc = self._run_grandchild_case("lambda *_: sys.exit(0)", trigger=lambda close: close(), term_grace=1.5)
+        self.assertEqual(0, rc)
 
     @unittest.skipIf(os.name != "posix", "POSIX-only supervisor")
     def test_normal_exit_terminates_orphaned_grandchild(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            gc_ready = os.path.join(tmp, "gc_ready")
-            child_pid_file = os.path.join(tmp, "grandchild.pid")
-            gc_code = (
-                "import signal, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"open({gc_ready!r}, 'w').write('ok'); "
-                "time.sleep(60)"
-            )
-            code = (
-                "import os, subprocess, sys, time; "
-                f"gc = subprocess.Popen([sys.executable, '-c', {gc_code!r}]); "
-                f"open({child_pid_file!r}, 'w').write(str(gc.pid)); "
-                f"deadline = time.monotonic() + 5.0\n"
-                f"while not os.path.exists({gc_ready!r}) and time.monotonic() < deadline: time.sleep(0.02)\n"
-                "sys.exit(0)"
-            )
-            prefix = (sys.executable, "-c")
-            rc = self._run_with_pipe([*prefix, code], allowed_prefix=prefix, term_grace=0.3)
-            self.assertEqual(0, rc)
-            self._assert_pid_exited(int(pathlib.Path(child_pid_file).read_text().strip()))
+        self.assertEqual(0, self._run_grandchild_case(None, trigger=None))
 
     @unittest.skipIf(os.name != "posix", "POSIX-only supervisor")
     def test_scratch_cleanup_unlocks_dirs_skips_symlinks_and_honours_persist(self):
@@ -278,8 +173,8 @@ class SupervisorTest(unittest.TestCase):
             os.mkdir(external)
             keep_file = os.path.join(external, "keep.txt")
             pathlib.Path(keep_file).write_text("keep")
+            prefix = (sys.executable, "-c")
 
-            # Form 1: --scratch-dir <path> with locked root and locked subdir + symlink
             scratch1 = os.path.join(tmp, "scratch1")
             os.mkdir(scratch1)
             locked1 = os.path.join(scratch1, "locked")
@@ -288,52 +183,29 @@ class SupervisorTest(unittest.TestCase):
             os.chmod(locked1, 0o000)
             os.symlink(external, os.path.join(scratch1, "extlink"))
             os.chmod(scratch1, 0o000)
-
-            prefix = (sys.executable, "-c")
-            rc = self._run_with_pipe([*prefix, "pass", "--scratch-dir", scratch1], allowed_prefix=prefix)
-            self.assertEqual(0, rc)
+            self.assertEqual(0, self._run_with_pipe([*prefix, "pass", "--scratch-dir", scratch1], allowed_prefix=prefix))
             self.assertEqual([], os.listdir(scratch1))
             self.assertTrue(os.path.exists(keep_file))
 
-            # Form 2: --scratch-dir=<path>
             scratch2 = os.path.join(tmp, "scratch2")
             os.mkdir(scratch2)
             os.mkdir(os.path.join(scratch2, "locked"), 0o500)
-            rc = self._run_with_pipe([*prefix, "pass", f"--scratch-dir={scratch2}"], allowed_prefix=prefix)
-            self.assertEqual(0, rc)
+            self.assertEqual(0, self._run_with_pipe([*prefix, "pass", f"--scratch-dir={scratch2}"], allowed_prefix=prefix))
             self.assertEqual([], os.listdir(scratch2))
 
-            # Form 3: --scratch-dir-persist retains files
             scratch3 = os.path.join(tmp, "scratch3")
             os.mkdir(scratch3)
             persisted = os.path.join(scratch3, "keep-me.txt")
             pathlib.Path(persisted).write_text("stay")
-            rc = self._run_with_pipe(
-                [*prefix, "pass", "--scratch-dir", scratch3, "--scratch-dir-persist"],
-                allowed_prefix=prefix,
-            )
+            rc = self._run_with_pipe([*prefix, "pass", "--scratch-dir", scratch3, "--scratch-dir-persist"], allowed_prefix=prefix)
             self.assertEqual(0, rc)
             self.assertTrue(os.path.exists(persisted))
 
-            # Form 4: symlink root with trailing / or /. and relative/traversal paths must not delete target
             symlink_root = os.path.join(tmp, "symlink_root")
             os.symlink(external, symlink_root)
-            for unsafe_path in (
-                symlink_root + "/",
-                symlink_root + "/.",
-                symlink_root + "/./",
-                os.path.join(scratch3, "..", "external"),
-                ".",
-                "..",
-                "/",
-                "//",
-                "//.",
-            ):
-                rc = self._run_with_pipe(
-                    [*prefix, "pass", "--scratch-dir", unsafe_path],
-                    allowed_prefix=prefix,
-                )
-                self.assertEqual(0, rc)
+            for unsafe in (symlink_root + "/", symlink_root + "/.", symlink_root + "/./",
+                           os.path.join(scratch3, "..", "external"), ".", "..", "/", "//", "//."):
+                self.assertEqual(0, self._run_with_pipe([*prefix, "pass", "--scratch-dir", unsafe], allowed_prefix=prefix))
                 self.assertTrue(os.path.exists(keep_file))
 
     def _assert_pid_exited(self, pid, timeout=2.0):
@@ -344,8 +216,7 @@ class SupervisorTest(unittest.TestCase):
             except ProcessLookupError:
                 return
             try:
-                stat_text = pathlib.Path(f"/proc/{pid}/stat").read_text()
-                if stat_text.rsplit(")", 1)[1].split()[0] == "Z":
+                if pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
                     return
             except OSError:
                 pass

@@ -17,6 +17,8 @@
 
 package org.finos.tracdap.common.exec.local;
 
+import com.google.common.io.MoreFiles;
+import com.google.common.io.RecursiveDeleteOption;
 import org.finos.tracdap.common.exception.*;
 import org.finos.tracdap.common.exec.*;
 import org.finos.tracdap.common.metadata.MetadataConstants;
@@ -720,10 +722,6 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         }
     }
 
-    // Accepted risk: Files.walkFileTree runs as the orchestrator user over scratch/. Tightening
-    // batchDir to 0700 first blocks external traversal, though a process that escaped termination
-    // (e.g. via setsid) while holding an open cwd inside scratch/ could still race to swap a
-    // subdirectory for a symlink; kernel-level PID/namespace isolation is out of scope here.
     private void deleteBatchDir(Path batchDir) {
 
         try {
@@ -739,42 +737,8 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                 log.debug("Could not tighten sandbox root [{}] before cleanup: {}", batchDir, e.getMessage());
             }
 
-            Files.walkFileTree(batchDir, new SimpleFileVisitor<>() {
-                @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    try {
-                        Files.deleteIfExists(file);
-                    }
-                    catch (IOException e) {
-                        log.warn("Failed to delete sandbox file [{}]: {}", file, e.getMessage(), e);
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult visitFileFailed(Path file, IOException exc) {
-                    log.warn("Failed to visit sandbox entry [{}]: {}", file, exc.getMessage(), exc);
-                    try {
-                        Files.deleteIfExists(file);
-                    }
-                    catch (IOException ignored) {
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
-                    if (exc != null)
-                        log.warn("Error traversing sandbox directory [{}]: {}", dir, exc.getMessage(), exc);
-                    try {
-                        Files.deleteIfExists(dir);
-                    }
-                    catch (IOException e) {
-                        log.warn("Failed to delete sandbox directory [{}]: {}", dir, e.getMessage(), e);
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
-            });
+            // Uses SecureDirectoryStream where supported (Linux/macOS), with insecure fallback otherwise.
+            MoreFiles.deleteRecursively(batchDir, RecursiveDeleteOption.ALLOW_INSECURE);
         }
         catch (IOException e) {
             log.warn("Failed to clean up sandbox directory [{}]: {}", batchDir, e.getMessage(), e);
