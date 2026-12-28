@@ -40,7 +40,6 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -116,7 +115,6 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
     private final Map<Long, Process> processMap = new HashMap<>();
     private final Set<Long> completionLog = new HashSet<>();
-    private final AtomicBoolean posixUnsupportedLogged = new AtomicBoolean(false);
 
     public LocalBatchExecutor(Properties properties) {
 
@@ -610,26 +608,12 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
     private void ensurePosixPermissions(Path path, Set<PosixFilePermission> targetPerms) throws IOException {
         var view = Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-        if (view == null) {
-            if (posixUnsupportedLogged.compareAndSet(false, true))
-                log.warn("POSIX file permissions are not supported for [{}]; sandbox filesystem isolation will not be enforced", path);
+        if (view == null)
             return;
-        }
         var attrs = view.readAttributes();
         if (attrs.isSymbolicLink() || attrs.permissions().equals(targetPerms))
             return;
-        try {
-            view.setPermissions(targetPerms);
-        }
-        catch (UnsupportedOperationException e) {
-            log.warn("Failed to apply POSIX permissions on [{}]: {}", path, e.getMessage());
-            return;
-        }
-        var actual = view.readAttributes().permissions();
-        if (!actual.equals(targetPerms)) {
-            log.warn("POSIX permissions on [{}] did not take effect (expected [{}], actual [{}]); filesystem may not enforce permissions",
-                    path, PosixFilePermissions.toString(targetPerms), PosixFilePermissions.toString(actual));
-        }
+        view.setPermissions(targetPerms);
     }
 
     private void deleteBatchDir(Path batchDir) {
