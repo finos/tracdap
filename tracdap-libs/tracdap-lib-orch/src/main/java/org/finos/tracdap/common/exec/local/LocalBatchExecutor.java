@@ -219,6 +219,8 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
             var batchDir = Path.of(batchState.getBatchDir());
             var volumeDir = batchDir.resolve(volumeName);
             var targetPerms = VOLUME_PERMS.get(volumeType);
+            if (targetPerms == null)
+                throw new EUnexpected();
             Files.createDirectory(volumeDir, posixFileAttribute(batchDir, targetPerms));
             ensurePosixPermissions(volumeDir, targetPerms);
 
@@ -381,7 +383,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
 
             if (process != null) {
                 try {
-                    // Close stdin first to signal EOF to the wrapper supervisor (or child process).
+                    // Close stdin first to signal EOF to a launchPrefix supervisor.
                     closeQuietly(process.getOutputStream());
 
                     if (process.isAlive()) {
@@ -621,6 +623,12 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
         }
         catch (UnsupportedOperationException e) {
             log.warn("Failed to apply POSIX permissions on [{}]: {}", path, e.getMessage());
+            return;
+        }
+        var actual = view.readAttributes().permissions();
+        if (!actual.equals(targetPerms)) {
+            log.warn("POSIX permissions on [{}] did not take effect (expected [{}], actual [{}]); filesystem may not enforce permissions",
+                    path, PosixFilePermissions.toString(targetPerms), PosixFilePermissions.toString(actual));
         }
     }
 
@@ -676,7 +684,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
     }
 
     private Path parseRelativeVolumePath(Path normalizedVolume, String pathArg, boolean allowVolumeRoot) {
-        if (pathArg == null || (!allowVolumeRoot && pathArg.isBlank()) || (!pathArg.isEmpty() && pathArg.isBlank()))
+        if (pathArg == null || (pathArg.isBlank() && !(allowVolumeRoot && pathArg.isEmpty())))
             return null;
         final Path rel;
         try { rel = Path.of(pathArg); } catch (InvalidPathException e) { return null; }
@@ -721,7 +729,7 @@ public class LocalBatchExecutor implements IBatchExecutor<LocalBatchState> {
                         break;
                     }
                     if (targetAttrs.isSymbolicLink() || targetAttrs.isOther())
-                        throw accessDenied(ctx + ": traverses symbolic link");
+                        throw accessDenied(ctx + ": traverses symbolic link or special file");
                 }
             }
 
