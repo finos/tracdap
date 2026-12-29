@@ -13,7 +13,9 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+import os
 import pathlib
+import stat
 import tempfile
 import typing as tp
 import unittest
@@ -131,6 +133,47 @@ class ImportModelTest(unittest.TestCase):
 
         long_path_scope = "long_" + "A" * 250
         self.test_load_model(long_path_scope)
+
+    @unittest.skipIf(util.is_windows(), "POSIX directory permissions are not enforced on Windows")
+    def test_load_model_dir_permissions_group_writable(self):
+
+        example_repo_url = pathlib.Path(__file__) \
+            .parent \
+            .joinpath("../../../../../../..") \
+            .resolve()
+
+        example_repo_config = meta.ResourceDefinition(
+            resourceType=meta.ResourceType.MODEL_REPOSITORY,
+            protocol="local",
+            properties={"repoUrl": str(example_repo_url)})
+
+        sys_config = config.RuntimeConfig()
+        sys_config.resources["example_repo"] = example_repo_config
+
+        stub_model_def = meta.ModelDefinition(
+            language="python",
+            repository="example_repo",
+            path="examples/models/python/src",
+            entryPoint="tutorial.hello_world.HelloWorldModel"
+        )
+
+        old_umask = os.umask(0o007)
+        try:
+            repositories = repos.RepositoryManager(sys_config)
+            loader = models.ModelLoader(repositories, self.scratch_dir)
+            loader.create_scope(self.test_scope)
+            loader.load_model_class(self.test_scope, stub_model_def)
+
+            models_dir = self.scratch_dir.joinpath("models")
+            scope_dir = models_dir.joinpath(self.test_scope)
+            checkout_dir = loader._get_checkout_dir(self.test_scope, stub_model_def)
+
+            for path in (models_dir, scope_dir, checkout_dir):
+                self.assertEqual(0o770, stat.S_IMODE(path.stat().st_mode) & 0o777, str(path))
+
+            loader.destroy_scope(self.test_scope)
+        finally:
+            os.umask(old_umask)
 
     def test_load_model_integrated(self):
 
