@@ -251,6 +251,7 @@ class TracRuntime:
                 self._server.start()
 
         except Exception as e:
+            self._restore_scratch_env()
             self._handle_startup_error(e)
 
     def stop(self, due_to_error=False):
@@ -349,7 +350,7 @@ class TracRuntime:
                 self._saved_scratch_env["HOME"] = home
                 os.environ["HOME"] = tmp_dir_str
 
-    def _clean_scratch_dir(self):
+    def _restore_scratch_env(self):
 
         if self._saved_scratch_env is not None:
             for key, value in self._saved_scratch_env.items():
@@ -359,6 +360,10 @@ class TracRuntime:
                     os.environ[key] = value
             self._saved_scratch_env = None
             tempfile.tempdir = None
+
+    def _clean_scratch_dir(self):
+
+        self._restore_scratch_env()
 
         if not self._scratch_dir_persist:
             _util.try_clean_dir(self._scratch_dir, remove=(not self._scratch_dir_provided))

@@ -18,6 +18,7 @@ import pathlib
 import stat
 import tempfile
 import unittest
+import unittest.mock as mock
 
 import tracdap.rt.config as cfg
 import tracdap.rt.exceptions as ex
@@ -155,6 +156,24 @@ class RuntimeScratchDirTest(unittest.TestCase):
 
         self.assertFalse(scratch_dir.joinpath(".tmp").exists())
         self.assertEqual(orig_tmpdir, os.environ.get("TMPDIR"))
+
+    def test_start_failure_after_prepare_restores_env(self):
+
+        scratch_dir = self.base_dir.joinpath("scratch_start_fail")
+        scratch_dir.mkdir()
+
+        orig_tmpdir = str(self.base_dir)
+        os.environ["TMPDIR"] = orig_tmpdir
+        os.environ.pop("HOME", None)
+
+        with mock.patch.object(runtime._repos, "RepositoryManager", side_effect=ex.EStartup("boom")):
+            with self.assertRaises(ex.EStartup):
+                with runtime.TracRuntime(cfg.RuntimeConfig(), scratch_dir=scratch_dir, dev_mode=False):
+                    pass
+
+        self.assertEqual(orig_tmpdir, os.environ.get("TMPDIR"))
+        self.assertIsNone(os.environ.get("HOME"))
+        self.assertIsNone(tempfile.tempdir)
 
 
 if __name__ == "__main__":
