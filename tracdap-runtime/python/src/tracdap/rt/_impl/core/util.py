@@ -308,7 +308,7 @@ def __try_clean_dir(normalized_path, remove):
 
     for item in normalized_path.iterdir():
 
-        if item.is_dir():
+        if not item.is_symlink() and item.is_dir():
             clean_ok &= __try_clean_dir(item, remove=True)
 
         else:
