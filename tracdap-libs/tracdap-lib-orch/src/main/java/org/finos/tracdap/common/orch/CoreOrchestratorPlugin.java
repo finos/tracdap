@@ -24,7 +24,7 @@ import org.finos.tracdap.common.config.ConfigManager;
 import org.finos.tracdap.common.db.JdbcSetup;
 import org.finos.tracdap.common.exception.EPluginNotAvailable;
 import org.finos.tracdap.common.exec.IBatchExecutor;
-import org.finos.tracdap.common.exec.local.LocalBatchExecutor;
+import org.finos.tracdap.common.exec.local.LocalUnisolatedExecutor;
 import org.finos.tracdap.common.plugin.PluginServiceInfo;
 import org.finos.tracdap.common.plugin.TracPlugin;
 
@@ -36,12 +36,12 @@ public class CoreOrchestratorPlugin extends TracPlugin {
 
     private static final String PLUGIN_NAME = "CORE_ORCHESTRATOR";
 
-    private static final String LOCAL_EXECUTOR_NAME = "LOCAL_EXECUTOR";
+    private static final String LOCAL_UNISOLATED_EXECUTOR_NAME = "LOCAL_UNISOLATED_EXECUTOR";
     private static final String LOCAL_JOB_CACHE_NAME = "LOCAL_JOB_CACHE";
     private static final String JDBC_JOB_CACHE_NAME = "JDBC_JIB_CACHE";
 
     private static final List<PluginServiceInfo> psi = List.of(
-            new PluginServiceInfo(IBatchExecutor.class, LOCAL_EXECUTOR_NAME, List.of("LOCAL")),
+            new PluginServiceInfo(IBatchExecutor.class, LOCAL_UNISOLATED_EXECUTOR_NAME, List.of("LOCAL_UNISOLATED", "LOCAL")),
             new PluginServiceInfo(IJobCacheManager.class, LOCAL_JOB_CACHE_NAME, List.of("LOCAL")),
             new PluginServiceInfo(IJobCacheManager.class, JDBC_JOB_CACHE_NAME, List.of("JDBC", "SQL")));
 
@@ -61,8 +61,8 @@ public class CoreOrchestratorPlugin extends TracPlugin {
 
         switch (serviceName) {
 
-            case LOCAL_EXECUTOR_NAME:
-                return (T) new LocalBatchExecutor(properties);
+            case LOCAL_UNISOLATED_EXECUTOR_NAME:
+                return (T) new LocalUnisolatedExecutor(properties);
 
             case LOCAL_JOB_CACHE_NAME:
                 return (T) new LocalJobCacheManager();
