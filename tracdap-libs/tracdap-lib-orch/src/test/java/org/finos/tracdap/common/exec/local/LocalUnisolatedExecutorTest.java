@@ -87,13 +87,15 @@ public class LocalUnisolatedExecutorTest {
         var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
         var plugin = new CoreOrchestratorPlugin();
 
-        var matching = plugin.serviceInfo().stream()
+        var allProtocols = plugin.serviceInfo().stream()
                 .filter(s -> s.serviceClass().equals(IBatchExecutor.class))
-                .collect(Collectors.toList());
+                .flatMap(s -> s.protocols().stream())
+                .collect(Collectors.toSet());
 
-        Assertions.assertEquals(1, matching.size());
-        Assertions.assertTrue(matching.get(0).protocols().contains("LOCAL_UNISOLATED"));
-        Assertions.assertTrue(matching.get(0).protocols().contains("LOCAL"));
+        Assertions.assertTrue(allProtocols.contains("LOCAL_UNISOLATED"));
+        Assertions.assertTrue(allProtocols.contains("LOCAL"));
+        Assertions.assertTrue(allProtocols.contains("LOCAL_CGROUP"));
+        Assertions.assertTrue(allProtocols.contains("LOCAL_SUDO"));
 
         for (var protocol : List.of("LOCAL_UNISOLATED", "LOCAL")) {
             var pluginConfig = PluginConfig.newBuilder()
