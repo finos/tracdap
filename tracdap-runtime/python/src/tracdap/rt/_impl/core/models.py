@@ -50,7 +50,7 @@ class ModelLoader:
         self.__scopes: tp.Dict[str, ModelLoader._ScopeState] = dict()
 
         safe_scratch_dir = _util.windows_unc_path(self.__scratch_dir)
-        safe_scratch_dir.mkdir(exist_ok=True, parents=False, mode=0o750)
+        safe_scratch_dir.mkdir(exist_ok=True, parents=False, mode=0o770)
 
     def create_scope(self, scope: str):
 
@@ -61,7 +61,7 @@ class ModelLoader:
             scope_dir = self.__scratch_dir.joinpath(scope)
 
             safe_scope_dir = _util.windows_unc_path(scope_dir)
-            safe_scope_dir.mkdir(exist_ok=False, parents=False, mode=0o750)
+            safe_scope_dir.mkdir(exist_ok=False, parents=False, mode=0o770)
 
             scope_state = ModelLoader._ScopeState(scope_dir)
             self.__scopes[scope] = scope_state
@@ -160,7 +160,7 @@ class ModelLoader:
 
         else:
             safe_checkout_dir = _util.windows_unc_path(checkout_dir)
-            safe_checkout_dir.mkdir(mode=0o750, parents=True, exist_ok=False)
+            safe_checkout_dir.mkdir(mode=0o770, parents=True, exist_ok=False)
 
             package_dir = repo.checkout(package, checkout_dir)
 
