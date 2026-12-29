@@ -48,7 +48,9 @@ public class LocalCgroupExecutor extends AbstractSudoBatchExecutor {
 
     private static final long MAX_ORCH_TASK_HEADROOM = 4096L;
     private static final long DELETE_WAIT_SECONDS = 5L;
+    private static final long DELETE_KILL_POLL_MS = 100L;
     private static final long STOP_DEADLINE_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    private static final long STOP_PASS2_DEADLINE_NANOS = TimeUnit.MILLISECONDS.toNanos(500L);
 
     private static final long DEFAULT_BUSY_RETRY_BUDGET_MS = 2_000L;
     private static final long DEFAULT_BUSY_RETRY_SLEEP_MS = 100L;
@@ -267,18 +269,35 @@ public class LocalCgroupExecutor extends AbstractSudoBatchExecutor {
         var jobCgroup = cgroupBatch.jobCgroup();
         var process = batch.process();
 
-        killCgroupQuietly(jobCgroup);
+        var waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(DELETE_WAIT_SECONDS);
 
-        try {
-            if (!process.waitFor(DELETE_WAIT_SECONDS, TimeUnit.SECONDS)) {
+        // Repeat cgroup.kill (plus destroyForcibly in case /bin/sh has not yet exec'd sudo)
+        // in short slices so an early-launch race before cgroup.procs is written never stalls
+        // for the full DELETE_WAIT_SECONDS.
+        while (true) {
+            killCgroupQuietly(jobCgroup);
+            if (!process.isAlive()) {
+                break;
+            }
+            process.destroyForcibly();
+
+            var remainingMs = TimeUnit.NANOSECONDS.toMillis(waitDeadline - System.nanoTime());
+            if (remainingMs <= 0) {
                 log.warn("Process for job [{}] (pid [{}]) did not exit within {}s after cgroup.kill",
                         jobKey, process.pid(), DELETE_WAIT_SECONDS);
-                process.destroyForcibly();
+                break;
             }
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.warn("Interrupted waiting for job [{}] (pid [{}]) termination", jobKey, process.pid());
+
+            try {
+                if (process.waitFor(Math.min(DELETE_KILL_POLL_MS, remainingMs), TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                log.warn("Interrupted waiting for job [{}] (pid [{}]) termination", jobKey, process.pid());
+                break;
+            }
         }
 
         removeJobCgroupWithRetry(jobKey, jobCgroup);
@@ -337,34 +356,47 @@ public class LocalCgroupExecutor extends AbstractSudoBatchExecutor {
             }
         }
 
-        // Pass 2: second cgroup.kill + destroyForcibly closes the early-launch race where a
-        // just-spawned /bin/sh wrote cgroup.procs after the first cgroup.kill
+        // Pass 2: second cgroup.kill + destroyForcibly upfront for all still-alive batches
+        // (closes early-launch race where /bin/sh wrote cgroup.procs after Pass 1), then wait
+        // against one short shared deadline so 500 D-state jobs stay bounded inside shutdown budget.
         for (var entry : remaining) {
             var batch = entry.getValue();
-            var process = batch.process();
-            var jobCgroup = batch.jobCgroup();
+            killCgroupQuietly(batch.jobCgroup());
+            if (batch.process().isAlive()) {
+                batch.process().destroyForcibly();
+            }
+        }
 
+        var pass2Deadline = System.nanoTime() + STOP_PASS2_DEADLINE_NANOS;
+        for (var entry : remaining) {
+            var process = entry.getValue().process();
+            if (!process.isAlive()) {
+                continue;
+            }
+            var waitNanos = pass2Deadline - System.nanoTime();
+            if (waitNanos <= 0) {
+                break;
+            }
             try {
-                killCgroupQuietly(jobCgroup);
-                if (process.isAlive()) {
-                    process.destroyForcibly();
-                    try {
-                        process.waitFor(200L, TimeUnit.MILLISECONDS);
-                    }
-                    catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-                try {
-                    deleteCgroupDir(jobCgroup);
-                }
-                catch (IOException e) {
-                    log.warn("Could not remove cgroup [{}] during shutdown for job [{}]: {}",
-                            jobCgroup, entry.getKey(), e.getMessage());
-                }
+                process.waitFor(waitNanos, TimeUnit.NANOSECONDS);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+
+        for (var entry : remaining) {
+            var batch = entry.getValue();
+            try {
+                deleteCgroupDir(batch.jobCgroup());
+            }
+            catch (IOException e) {
+                log.warn("Could not remove cgroup [{}] during shutdown for job [{}]: {}",
+                        batch.jobCgroup(), entry.getKey(), e.getMessage());
             }
             finally {
-                closeProcessStreams(process);
+                closeProcessStreams(batch.process());
             }
         }
 
@@ -613,12 +645,14 @@ public class LocalCgroupExecutor extends AbstractSudoBatchExecutor {
                 try {
                     deleteCgroupDir(cgroup);
                 }
-                catch (DirectoryNotEmptyException busy) {
-                    log.warn("Stale job cgroup [{}] is still busy; scheduling deferred cleanup", cgroup);
-                    enqueuePendingCleanup(cgroup);
-                }
                 catch (IOException e) {
-                    log.warn("Failed to sweep stale job cgroup [{}]: {}", cgroup, e.getMessage());
+                    if (isCgroupBusyException(e)) {
+                        log.warn("Stale job cgroup [{}] is still busy; scheduling deferred cleanup", cgroup);
+                        enqueuePendingCleanup(cgroup);
+                    }
+                    else {
+                        log.warn("Failed to sweep stale job cgroup [{}]: {}", cgroup, e.getMessage());
+                    }
                 }
             }
         }
@@ -635,7 +669,12 @@ public class LocalCgroupExecutor extends AbstractSudoBatchExecutor {
                 deleteCgroupDir(jobCgroup);
                 return;
             }
-            catch (DirectoryNotEmptyException busy) {
+            catch (IOException e) {
+                if (!isCgroupBusyException(e)) {
+                    log.error("Non-recoverable error removing cgroup [{}] for job [{}]: {}",
+                            jobCgroup, jobKey, e.getMessage(), e);
+                    return;
+                }
                 killCgroupQuietly(jobCgroup);
                 var remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
                 if (remainingMs <= 0) {
@@ -647,18 +686,13 @@ public class LocalCgroupExecutor extends AbstractSudoBatchExecutor {
                 try {
                     Thread.sleep(Math.min(busyRetrySleepMs, remainingMs));
                 }
-                catch (InterruptedException e) {
+                catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     log.warn("Interrupted retrying cgroup deletion [{}] for job [{}]; deferring cleanup",
                             jobCgroup, jobKey);
                     enqueuePendingCleanup(jobCgroup);
                     return;
                 }
-            }
-            catch (IOException e) {
-                log.error("Non-recoverable error removing cgroup [{}] for job [{}]: {}",
-                        jobCgroup, jobKey, e.getMessage(), e);
-                return;
             }
         }
     }
@@ -707,23 +741,39 @@ public class LocalCgroupExecutor extends AbstractSudoBatchExecutor {
                 deleteCgroupDir(cgroupPath);
                 pendingCgroupCleanup.remove(cgroupPath, state);
             }
-            catch (DirectoryNotEmptyException busy) {
-                var ageMs = now - state.firstSeenMs;
-                if (ageMs >= pendingDropAfterMs) {
-                    log.error("Dropping stuck cgroup [{}] from cleanup queue after {}ms", cgroupPath, ageMs);
+            catch (IOException e) {
+                if (isCgroupBusyException(e)) {
+                    var ageMs = now - state.firstSeenMs;
+                    if (ageMs >= pendingDropAfterMs) {
+                        log.error("Dropping stuck cgroup [{}] from cleanup queue after {}ms", cgroupPath, ageMs);
+                        pendingCgroupCleanup.remove(cgroupPath, state);
+                    }
+                    else if (ageMs >= pendingAlertAfterMs && !state.alerted) {
+                        state.alerted = true;
+                        log.error("Cgroup [{}] has remained busy for {}ms; continuing periodic cleanup", cgroupPath, ageMs);
+                    }
+                }
+                else {
+                    log.error("Dropping cgroup [{}] from cleanup queue due to non-EBUSY error: {}",
+                            cgroupPath, e.getMessage(), e);
                     pendingCgroupCleanup.remove(cgroupPath, state);
                 }
-                else if (ageMs >= pendingAlertAfterMs && !state.alerted) {
-                    state.alerted = true;
-                    log.error("Cgroup [{}] has remained busy for {}ms; continuing periodic cleanup", cgroupPath, ageMs);
-                }
-            }
-            catch (IOException e) {
-                log.error("Dropping cgroup [{}] from cleanup queue due to non-EBUSY error: {}",
-                        cgroupPath, e.getMessage(), e);
-                pendingCgroupCleanup.remove(cgroupPath, state);
             }
         }
+    }
+
+    static boolean isCgroupBusyException(IOException e) {
+        if (e instanceof DirectoryNotEmptyException) {
+            return true;
+        }
+        if (e instanceof FileSystemException) {
+            var reason = ((FileSystemException) e).getReason();
+            if (reason != null) {
+                var lower = reason.toLowerCase(Locale.ROOT);
+                return lower.contains("busy") || lower.contains("ebusy");
+            }
+        }
+        return false;
     }
 
     private void killCgroupQuietly(Path jobCgroup) {

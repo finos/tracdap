@@ -247,6 +247,6 @@ public class LocalSudoExecutorTest {
         var logText = Files.readString(sudoLog);
         Assertions.assertTrue(logText.contains("-n -u trac_runtime -g trac -- " + setsidStub + " -w -- " + setprivStub + " --no-new-privs --"), logText);
         Assertions.assertTrue(logText.contains(killStub + " -s KILL -- -"), logText);
-        Assertions.assertTrue(logText.contains(chmodStub + " -fR ug+rwx -- "), logText);
+        Assertions.assertTrue(logText.contains(chmodStub + " -fR ug+rwx,a-t -- "), logText);
     }
 }

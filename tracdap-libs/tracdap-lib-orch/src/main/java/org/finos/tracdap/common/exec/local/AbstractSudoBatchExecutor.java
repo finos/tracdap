@@ -172,7 +172,7 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
                 sudoBinary.toString(),
                 "-n", "-u", RUNTIME_USER, "-g", RUNTIME_GROUP, "--",
                 chmodBinary.toString(),
-                "-fR", "ug+rwx", "--",
+                "-fR", "ug+rwx,a-t", "--",
                 scratchDir.toString());
 
         var pb = new ProcessBuilder(cmd);
@@ -225,23 +225,29 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
 
     protected void runStartupProbe(List<String> command, String description) {
 
-        var pb = new ProcessBuilder(command);
-        pb.redirectInput(ProcessBuilder.Redirect.from(NULL_FILE));
-        pb.redirectErrorStream(true);
-
+        Path outputFile = null;
         Process proc = null;
+
         try {
+            outputFile = Files.createTempFile("trac-probe-", ".out");
+
+            var pb = new ProcessBuilder(command);
+            pb.redirectInput(ProcessBuilder.Redirect.from(NULL_FILE));
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(outputFile.toFile());
+
             proc = pb.start();
-            var output = readBoundedOutput(proc.getInputStream());
 
             if (!proc.waitFor(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 proc.destroyForcibly();
+                proc.waitFor(1, TimeUnit.SECONDS);
                 var err = String.format("%s startup probe timed out after %ds", description, PROBE_TIMEOUT_SECONDS);
                 log.error(err);
                 throw new EStartup(err);
             }
 
             if (proc.exitValue() != 0) {
+                var output = readBoundedFile(outputFile);
                 var err = String.format(
                         "%s startup probe failed (exit code %d): %s",
                         description, proc.exitValue(), output.isBlank() ? "(no output)" : output.trim());
@@ -270,24 +276,32 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
             if (proc != null) {
                 closeProcessStreams(proc);
             }
+            if (outputFile != null) {
+                try {
+                    Files.deleteIfExists(outputFile);
+                }
+                catch (IOException ignored) {
+                    // Best-effort temp file cleanup
+                }
+            }
         }
     }
 
-    private String readBoundedOutput(InputStream stream) throws IOException {
-        var buffer = new byte[MAX_PROBE_OUTPUT_BYTES];
-        var total = 0;
-        while (total < buffer.length) {
-            var n = stream.read(buffer, total, buffer.length - total);
-            if (n < 0) {
-                break;
+    private String readBoundedFile(Path file) {
+        try (InputStream stream = Files.newInputStream(file)) {
+            var buffer = new byte[MAX_PROBE_OUTPUT_BYTES];
+            var total = 0;
+            while (total < buffer.length) {
+                var n = stream.read(buffer, total, buffer.length - total);
+                if (n < 0) {
+                    break;
+                }
+                total += n;
             }
-            total += n;
+            return new String(buffer, 0, total, StandardCharsets.UTF_8);
         }
-        // Drain any excess bytes so the child never blocks on a full pipe before exiting
-        var discard = new byte[512];
-        while (stream.read(discard) >= 0) {
-            // discard
+        catch (IOException e) {
+            return "";
         }
-        return new String(buffer, 0, total, StandardCharsets.UTF_8);
     }
 }

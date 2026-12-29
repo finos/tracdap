@@ -227,8 +227,9 @@ public class LocalIsolationIntegrationTest {
         try {
             state = exec.addVolume(jobKey, state, "scratch", BatchVolumeType.SCRATCH_VOLUME);
 
-            var script = "mkdir -p \"$1/locked\" && echo secret > \"$1/locked/f.txt\" && " +
-                    "chmod 000 \"$1/locked/f.txt\" && chmod 000 \"$1/locked\"";
+            var script = "mkdir -p \"$1/locked\" \"$1/sticky\" && " +
+                    "echo secret > \"$1/locked/f.txt\" && chmod 000 \"$1/locked/f.txt\" && chmod 000 \"$1/locked\" && " +
+                    "echo sticky > \"$1/sticky/f.txt\" && chmod 1770 \"$1/sticky\"";
 
             var cfg = BatchConfig.forCommand(LaunchCmd.custom("/bin/sh"), List.of(
                     LaunchArg.string("-c"), LaunchArg.string(script),

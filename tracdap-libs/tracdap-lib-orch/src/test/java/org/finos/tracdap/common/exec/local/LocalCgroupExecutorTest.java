@@ -184,7 +184,8 @@ public class LocalCgroupExecutorTest {
                 return;
             }
             if (simulateBusy.get() && cgroupDir.getFileName().toString().startsWith("tracdap_")) {
-                throw new DirectoryNotEmptyException(cgroupDir.toString());
+                // Match real Linux cgroup v2 kernfs rmdir(2) EBUSY translation in OpenJDK
+                throw new FileSystemException(cgroupDir.toString(), null, "Device or resource busy");
             }
             // Remove simulated pseudo-files so regular-FS rmdir succeeds
             try (var files = Files.list(cgroupDir)) {
