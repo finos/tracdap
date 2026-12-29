@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses as dc
 import datetime as dt
+import os
 import signal
 import threading
 
@@ -94,6 +95,7 @@ class TracRuntime:
         self._scratch_dir = scratch_dir
         self._scratch_dir_provided = True if scratch_dir is not None else False
         self._scratch_dir_persist = scratch_dir_persist
+        self._saved_scratch_env: tp.Optional[tp.Dict[str, tp.Optional[str]]] = None
         self._plugin_packages = plugin_packages or []
         self._dev_mode = dev_mode
         self._dev_mode_translator = None
@@ -332,7 +334,31 @@ class TracRuntime:
         except Exception:
             raise _ex.EStartup(f"Scratch directory [{self._scratch_dir}] is not writable")
 
+        if not self._dev_mode and self._scratch_dir_provided:
+            tmp_dir = self._scratch_dir.joinpath(".tmp")
+            safe_tmp_dir = _util.windows_unc_path(tmp_dir)
+            safe_tmp_dir.mkdir(mode=0o770, exist_ok=True)
+            tmp_dir_str = str(tmp_dir.resolve())
+
+            self._saved_scratch_env = {"TMPDIR": os.environ.get("TMPDIR")}
+            os.environ["TMPDIR"] = tmp_dir_str
+            tempfile.tempdir = None
+
+            home = os.environ.get("HOME")
+            if not home or not os.path.isdir(home) or not os.access(home, os.W_OK | os.X_OK):
+                self._saved_scratch_env["HOME"] = home
+                os.environ["HOME"] = tmp_dir_str
+
     def _clean_scratch_dir(self):
+
+        if self._saved_scratch_env is not None:
+            for key, value in self._saved_scratch_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            self._saved_scratch_env = None
+            tempfile.tempdir = None
 
         if not self._scratch_dir_persist:
             _util.try_clean_dir(self._scratch_dir, remove=(not self._scratch_dir_provided))
