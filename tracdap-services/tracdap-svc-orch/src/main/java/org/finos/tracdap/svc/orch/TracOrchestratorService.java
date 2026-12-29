@@ -62,6 +62,7 @@ import java.io.Serializable;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 
@@ -69,21 +70,28 @@ public class TracOrchestratorService extends TracServiceBase {
 
     private static final int CONCURRENT_REQUESTS = 30;
 
+    // Running jobs hold 0 JobManager threads; at most 1 thread acts per job via its exclusive
+    // CacheTicket. Sizing to 30 matches CONCURRENT_REQUESTS and the 30-connection JDBC pool cap.
+    static final int JOB_MANAGER_THREADS = CONCURRENT_REQUESTS;
+    static final Duration DEFAULT_JOB_MANAGER_SHUTDOWN_CAP = Duration.ofSeconds(10);
+
     private final Logger log = LoggerFactory.getLogger(getClass());
 
     private final PluginManager pluginManager;
     private final ConfigManager configManager;
     private final PluginRegistry registry;
 
-    private EventLoopGroup bossGroup;
-    private EventLoopGroup nettyGroup;
-    private EventLoopGroup serviceGroup;
+    EventLoopGroup bossGroup;
+    EventLoopGroup nettyGroup;
+    EventLoopGroup serviceGroup;
+    ScheduledThreadPoolExecutor jobManagerExecutor;
+    Duration jobManagerShutdownCap = DEFAULT_JOB_MANAGER_SHUTDOWN_CAP;
 
-    private Server server;
-    private ManagedChannel clientChannel;
+    Server server;
+    ManagedChannel clientChannel;
 
-    private IBatchExecutor<? extends Serializable> batchExecutor;
-    private JobManager jobManager;
+    IBatchExecutor<? extends Serializable> batchExecutor;
+    JobManager jobManager;
     private PlatformConfigReconciler platformConfigReconciler;
 
     public static void main(String[] args) {
@@ -140,9 +148,12 @@ public class TracOrchestratorService extends TracServiceBase {
             bossGroup = new NioEventLoopGroup(1, new DefaultThreadFactory("orch-boss"));
             nettyGroup = new NioEventLoopGroup(2, new DefaultThreadFactory("orch-netty"));
 
-            // Main executor for requests and background tasks
+            // Main executor for gRPC requests and client callbacks
             serviceGroup = new NioEventLoopGroup(CONCURRENT_REQUESTS, new DefaultThreadFactory("orch-svc"));
-            registry.addSingleton(ScheduledExecutorService.class, serviceGroup);
+
+            // Dedicated pool for JobManager timers and transitions, off Netty's serviceGroup
+            jobManagerExecutor = createJobManagerExecutor();
+            registry.addSingleton(ScheduledExecutorService.class, jobManagerExecutor);
 
             // Set up API clients and cross-cutting concerns
             var clientChannelFactory = new ClientChannelFactory(clientChannelType);
@@ -248,6 +259,22 @@ public class TracOrchestratorService extends TracServiceBase {
             return server.awaitTermination(remaining.toMillis(), TimeUnit.MILLISECONDS);
         });
 
+        var jobMonitorDown = shutdownResource("Job monitor service", deadline, remaining -> {
+
+            jobManager.stop();
+            return true;
+        });
+
+        var jobPoolDown = shutdownResource("Job manager thread pool", deadline, remaining -> {
+
+            jobManagerExecutor.shutdown();
+            var waitMillis = Math.min(remaining.toMillis(), jobManagerShutdownCap.toMillis());
+            var terminated = jobManagerExecutor.awaitTermination(waitMillis, TimeUnit.MILLISECONDS);
+            if (!terminated)
+                jobManagerExecutor.shutdownNow();
+            return terminated;
+        });
+
         var clientDown = shutdownResource("Metadata service client", deadline, remaining -> {
 
             clientChannel.shutdown();
@@ -257,12 +284,6 @@ public class TracOrchestratorService extends TracServiceBase {
         var executorDown = shutdownResource("Executor service", deadline, remainingTime -> {
 
             batchExecutor.stop();
-            return true;
-        });
-
-        var jobMonitorDown = shutdownResource("Job monitor service", deadline, remaining -> {
-
-            jobManager.stop();
             return true;
         });
 
@@ -284,7 +305,7 @@ public class TracOrchestratorService extends TracServiceBase {
             return bossGroup.awaitTermination(remaining.toMillis(), TimeUnit.MILLISECONDS);
         });
 
-        if (serverDown && clientDown && executorDown && jobMonitorDown &&
+        if (serverDown && jobMonitorDown && jobPoolDown && clientDown && executorDown &&
                 serviceThreadsDown && nettyDown && bossDown)
             return 0;
 
@@ -295,6 +316,18 @@ public class TracOrchestratorService extends TracServiceBase {
             clientChannel.shutdownNow();
 
         return -1;
+    }
+
+    static ScheduledThreadPoolExecutor createJobManagerExecutor() {
+
+        var executor = new ScheduledThreadPoolExecutor(
+                JOB_MANAGER_THREADS,
+                new DefaultThreadFactory("orch-jobs"));
+
+        executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        executor.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
+
+        return executor;
     }
 
     private GrpcConcern buildCommonConcerns() {
