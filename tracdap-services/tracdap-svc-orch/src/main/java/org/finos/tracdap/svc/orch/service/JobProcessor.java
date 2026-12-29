@@ -850,7 +850,9 @@ public class JobProcessor {
         lifecycle.processJobResult(newState);
         lifecycle.saveJobResult(newState);
 
-        newState.cacheStatus = CacheStatus.READY_TO_REMOVE;
+        newState.cacheStatus = newState.executorState != null
+                ? CacheStatus.READY_FOR_CLEANUP
+                : CacheStatus.READY_TO_REMOVE;
 
         return newState;
     }
