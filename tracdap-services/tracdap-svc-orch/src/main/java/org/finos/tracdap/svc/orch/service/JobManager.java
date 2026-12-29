@@ -365,7 +365,7 @@ public class JobManager {
         return getNextOperation(cacheEntry.key(), cacheEntry.revision(), cacheEntry.status());
     }
 
-    private JobOperation getNextOperation(String key, int revision, String cacheStatus) {
+    JobOperation getNextOperation(String key, int revision, String cacheStatus) {
 
         var operation = new JobOperation();
         operation.jobKey = key;
@@ -423,7 +423,7 @@ public class JobManager {
             case CacheStatus.READY_FOR_CLEANUP:
                 operation.operationName = "clean_up_job";
                 operation.operation = processor::cleanUpJob;
-                operation.timeout = cacheTicketDuration;
+                operation.timeout = executorTicketDuration;
                 break;
 
             case CacheStatus.READY_TO_REMOVE:
