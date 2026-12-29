@@ -268,11 +268,16 @@ public class TracOrchestratorService extends TracServiceBase {
         var jobPoolDown = shutdownResource("Job manager thread pool", deadline, remaining -> {
 
             jobManagerExecutor.shutdown();
-            var waitMillis = Math.min(remaining.toMillis(), jobManagerShutdownCap.toMillis());
-            var terminated = jobManagerExecutor.awaitTermination(waitMillis, TimeUnit.MILLISECONDS);
-            if (!terminated)
-                jobManagerExecutor.shutdownNow();
-            return terminated;
+            var terminated = false;
+            try {
+                var waitMillis = Math.min(remaining.toMillis(), jobManagerShutdownCap.toMillis());
+                terminated = jobManagerExecutor.awaitTermination(waitMillis, TimeUnit.MILLISECONDS);
+                return terminated;
+            }
+            finally {
+                if (!terminated)
+                    jobManagerExecutor.shutdownNow();
+            }
         });
 
         var clientDown = shutdownResource("Metadata service client", deadline, remaining -> {

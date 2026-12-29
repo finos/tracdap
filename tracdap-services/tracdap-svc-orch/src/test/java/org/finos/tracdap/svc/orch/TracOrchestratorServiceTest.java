@@ -73,10 +73,18 @@ public class TracOrchestratorServiceTest {
         var service = mockServiceForShutdown(events);
 
         var taskStarted = new CountDownLatch(1);
+        var allowTaskFinish = new CountDownLatch(1);
+
+        Mockito.doAnswer(inv -> {
+            events.add("jobManager.stop");
+            allowTaskFinish.countDown();
+            return null;
+        }).when(service.jobManager).stop();
+
         service.jobManagerExecutor.submit(() -> {
             taskStarted.countDown();
             try {
-                Thread.sleep(100);
+                Assertions.assertTrue(allowTaskFinish.await(5, TimeUnit.SECONDS));
             }
             catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
