@@ -297,6 +297,22 @@ public class JobProcessorTest {
     }
 
     @Test
+    void handleProcessingFailed_withExecutorStateRoutesToCleanup() {
+
+        var jobState = jobState(JobStatusCode.FAILED, "Executor message");
+        jobState.clientConfig = passThroughClient();
+        jobState.executorState = new JobExecutorState<>();
+
+        Mockito.when(metaClient.writeBatch(ArgumentMatchers.any()))
+                .thenReturn(MetadataWriteBatchResponse.getDefaultInstance());
+
+        var newState = processor.handleProcessingFailed(jobState, "Result could not be saved");
+
+        Assertions.assertEquals(CacheStatus.READY_FOR_CLEANUP, newState.cacheStatus);
+        Assertions.assertEquals(JobStatusCode.FAILED, newState.tracStatus);
+    }
+
+    @Test
     void checkJob_cachedJobSameTenant() {
 
         var jobState = jobState(JobStatusCode.SUCCEEDED, null);
