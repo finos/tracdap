@@ -61,6 +61,7 @@ executor:
     startupDelay: 0
     pollInterval: 1
     captureMaxSize: 1
+    envPassThrough: GITHUB_TOKEN,AWS_*,GOOGLE_*,CLOUDSDK_*,AZURE_*
 
 
 gateway:

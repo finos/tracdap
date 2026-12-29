@@ -33,7 +33,7 @@ import java.util.Properties;
 
 public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
 
-    private LocalBatchExecutor localExecutor;
+    private LocalUnisolatedExecutor localExecutor;
 
     @BeforeEach
     public void setupExecutor(@TempDir Path tempDir) throws Exception {
@@ -41,10 +41,10 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
 
         var executorProps = new Properties();
-        executorProps.setProperty(LocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
-        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
+        executorProps.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
+        executorProps.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
 
-        localExecutor = new LocalBatchExecutor(executorProps);
+        localExecutor = new LocalUnisolatedExecutor(executorProps);
         executor = localExecutor;
         executor.start();
     }
@@ -80,11 +80,11 @@ public class LocalExecutorBasicTest extends ExecutorBasicTestSuite {
         var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
 
         var executorProps = new Properties();
-        executorProps.setProperty(LocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
-        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
-        executorProps.setProperty(LocalBatchExecutor.CONFIG_BATCH_PERSIST, "true");
+        executorProps.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
+        executorProps.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
+        executorProps.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_PERSIST, "true");
 
-        var persistExecutor = new LocalBatchExecutor(executorProps);
+        var persistExecutor = new LocalUnisolatedExecutor(executorProps);
         persistExecutor.start();
 
         var jobKey = UuidFactory.DEFAULT.allocate().toString();
