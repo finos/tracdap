@@ -73,7 +73,7 @@ public abstract class AbstractLocalBatchExecutor implements IBatchExecutor<Local
     protected static final String BATCH_LOST_MESSAGE = "Local batch process lost (orchestrator restarted)";
 
     private static final String JOB_DIR_PREFIX = "tracdap_";
-    private static final File NULL_FILE = new File(IS_WINDOWS ? "NUL" : "/dev/null");
+    protected static final File NULL_FILE = new File(IS_WINDOWS ? "NUL" : "/dev/null");
 
     // Do not enable the runtime API for local batches yet (i.e. stick with the current behavior)
     private static final List<Feature> EXECUTOR_FEATURES = List.of(Feature.OUTPUT_VOLUMES);
@@ -423,9 +423,12 @@ public abstract class AbstractLocalBatchExecutor implements IBatchExecutor<Local
             if (batch != null) {
                 terminateBatchProcess(jobKey, batch);
             }
-            else if (batchState.getPid() != 0L) {
-                log.warn("Process handle not found for job [{}] (pid [{}]), skipping termination",
-                        jobKey, batchState.getPid());
+            else {
+                if (batchState.getPid() != 0L) {
+                    log.warn("Process handle not found for job [{}] (pid [{}]), skipping termination",
+                            jobKey, batchState.getPid());
+                }
+                onMissingBatchOnDelete(jobKey, batchDir);
             }
 
             if (!batchPersist) {
@@ -654,6 +657,10 @@ public abstract class AbstractLocalBatchExecutor implements IBatchExecutor<Local
         env.putAll(batchConfig.getEnvironment());
     }
 
+    protected void onMissingBatchOnDelete(String jobKey, Path batchDir) {
+        // Default no-op; cgroup executors may clean up orphaned cgroups after restart
+    }
+
     protected void onDeleteBatchDirFailed(String jobKey, Path batchDir, IOException error) {
         log.warn("Failed to clean up sandbox directory [{}] for job [{}]: {}",
                 batchDir, jobKey, error.getMessage(), error);
@@ -877,7 +884,7 @@ public abstract class AbstractLocalBatchExecutor implements IBatchExecutor<Local
         }
     }
 
-    private Path createDirectoryWithMode(Path dir, Set<PosixFilePermission> perms) throws IOException {
+    protected Path createDirectoryWithMode(Path dir, Set<PosixFilePermission> perms) throws IOException {
         if (posixSupported) {
             var created = Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(perms));
             setPosixPermissionsQuietly(created, perms);

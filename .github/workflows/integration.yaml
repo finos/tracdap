@@ -177,6 +177,92 @@ jobs:
           retention-days: 7
 
 
+  local-isolation:
+
+    # Pinned to ubuntu-24.04 because newer ubuntu-latest switched to sudo-rs (Rust),
+    # which rejects !requiretty / !pam_session / !pam_setcred. Production AlmaLinux 10
+    # ships classic C sudo 1.9.15, which ubuntu-24.04 (sudo 1.9.15p5) matches so CI
+    # validates the exact production sudoers configuration.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Configure Gradle mirror
+        run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          cp .github/gradle/maven-central-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
+
+      - name: Pre-compile test classes
+        run: ./gradlew :tracdap-lib-orch:testClasses --no-daemon
+
+      - name: Provision ephemeral isolation accounts and sudoers
+        run: |
+          sudo groupadd --system trac
+          sudo useradd --system --no-create-home --home-dir /nonexistent --gid trac trac_platform
+          sudo useradd --system --no-create-home --home-dir /home/trac_runtime --gid trac trac_runtime
+          sudo mkdir -p /home/trac_runtime
+          sudo chown root:root /home/trac_runtime
+          sudo chmod 0555 /home/trac_runtime
+
+          sudo tee /etc/sudoers.d/trac-local-executor > /dev/null <<'EOF'
+          Defaults:trac_platform !requiretty, !use_pty, env_reset, always_set_home, !pam_session, !pam_setcred, umask=0007, umask_override
+          Defaults:trac_platform env_keep = "SSL_CERT_FILE REQUESTS_CA_BUNDLE VIRTUAL_ENV LANG LC_ALL LC_CTYPE TZ HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
+
+          trac_platform ALL=(trac_runtime:trac) NOPASSWD: /usr/bin/unshare, /usr/bin/setsid, /usr/bin/kill, /usr/bin/chmod
+          EOF
+          sudo chown root:root /etc/sudoers.d/trac-local-executor
+          sudo chmod 0440 /etc/sudoers.d/trac-local-executor
+          sudo visudo -cf /etc/sudoers.d/trac-local-executor
+
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+          # Allow trac_platform to traverse workspace and write Gradle state/build outputs
+          sudo chmod o+rx /home/runner /home/runner/work /home/runner/work/tracdap || true
+          sudo chmod -R a+rX "$GITHUB_WORKSPACE"
+          sudo cp -a "${GRADLE_USER_HOME:-$HOME/.gradle}" /tmp/gradle-trac-platform
+          sudo mkdir -p /tmp/trac-platform-home
+          sudo chown -R trac_platform:trac /tmp/gradle-trac-platform /tmp/trac-platform-home "$GITHUB_WORKSPACE/.gradle" "$GITHUB_WORKSPACE/build"
+
+      - name: Run local executor isolation integration tests
+        run: |
+          sudo systemd-run --pipe --wait --collect \
+            -p User=trac_platform \
+            -p Group=trac \
+            -p Delegate=yes \
+            -p DelegateSubgroup=orch \
+            -p UMask=0007 \
+            --working-directory="$GITHUB_WORKSPACE" \
+            --setenv=HOME=/tmp/trac-platform-home \
+            --setenv=JAVA_HOME="$JAVA_HOME" \
+            --setenv=PATH="$PATH" \
+            --setenv=GRADLE_USER_HOME=/tmp/gradle-trac-platform \
+            --setenv=TRAC_SECRET_KEY=ci-isolation-sentinel-secret \
+            ./gradlew :tracdap-lib-orch:integration -DintegrationTags="local-isolation" --no-daemon
+
+      - name: Restore workspace build ownership
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/.gradle" "$GITHUB_WORKSPACE/build"
+
+      - name: Store failed test results
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: junit-test-results-local-isolation
+          path: build/modules/tracdap-lib-orch/reports/**
+          retention-days: 7
+
+
   end-to-end:
 
     runs-on: ubuntu-latest

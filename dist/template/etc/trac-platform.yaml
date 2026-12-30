@@ -44,6 +44,8 @@ jobCache:
 
 
 executor:
+  # Local sandbox default (unisolated). For OS-isolated local execution, use
+  # LOCAL_CGROUP (production Linux with systemd cgroup v2) or LOCAL_SUDO (Docker).
   protocol: LOCAL
   properties:
     # Set this to the venv of your local TRAC execution environment
