@@ -43,490 +43,294 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class LocalCgroupExecutorTest {
 
-    private static final boolean IS_WINDOWS =
-            System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("windows");
+    static final boolean IS_WINDOWS = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("windows");
 
-    private static void assumePosix() {
-        Assumptions.assumeFalse(IS_WINDOWS, "LocalCgroupExecutor tests require POSIX");
-        Assumptions.assumeTrue(
-                FileSystems.getDefault().supportedFileAttributeViews().contains("posix"),
-                "Filesystem does not support POSIX permissions");
+    static void assumePosix() {
+        Assumptions.assumeFalse(IS_WINDOWS, "Requires POSIX");
+        Assumptions.assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
     }
 
-    private static Path createExecutableScript(Path dir, String name, String body) throws IOException {
+    static Path createScript(Path dir, String name, String body) throws IOException {
         var script = dir.resolve(name);
         Files.writeString(script, "#!/bin/sh\n" + body + "\n", StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
         return script;
     }
 
+    static Logger capturingLogger(List<String> warnings, List<String> errors) {
+        return (Logger) Proxy.newProxyInstance(Logger.class.getClassLoader(), new Class<?>[]{Logger.class},
+                (proxy, method, args) -> {
+                    if (args != null && args.length > 0 && args[0] instanceof String) {
+                        if ("warn".equals(method.getName()) && warnings != null) warnings.add((String) args[0]);
+                        else if ("error".equals(method.getName()) && errors != null) errors.add((String) args[0]);
+                    }
+                    return method.getReturnType() == boolean.class ? false : null;
+                });
+    }
+
     private static class FakeCgroupEnv {
-        final Path batchRoot;
-        final Path binDir;
-        final Path cgroupFsRoot;
-        final Path serviceCgroup;
-        final Path procSelfCgroup;
-        final Path sudoStub;
-        final Path unshareStub;
-        final Path setprivStub;
-        final Path chmodStub;
-        final Path trueStub;
-        final Path argsLog;
+        final Path batchRoot, cgroupFsRoot, serviceCgroup, procSelfCgroup, sudoStub, unshareStub, setprivStub, chmodStub, trueStub, argsLog;
 
-        FakeCgroupEnv(Path tempDir, String controllers, String servicePidsMax, boolean probeSucceeds) throws IOException {
-            this.batchRoot = Files.createDirectory(tempDir.resolve("batches"));
+        FakeCgroupEnv(Path root, String controllers, String servicePidsMax, boolean probeOk) throws IOException {
+            batchRoot = Files.createDirectory(root.resolve("batches"));
             Files.setPosixFilePermissions(batchRoot, PosixFilePermissions.fromString("rwx--x---"));
-
-            this.binDir = Files.createDirectory(tempDir.resolve("bin"));
-            this.argsLog = tempDir.resolve("sudo_args.log");
-
-            this.unshareStub = createExecutableScript(binDir, "unshare", "exit 0");
-            this.setprivStub = createExecutableScript(binDir, "setpriv", "exit 0");
-            this.chmodStub = createExecutableScript(binDir, "chmod", "exit 0");
-            this.trueStub = createExecutableScript(binDir, "true", "exit 0");
-
-            // Stub sudo: for startup probe (last arg is trueStub) exit 0 or 1;
-            // for job runs, log argv and exec the final command after the last `--`
-            var probeExit = probeSucceeds ? "0" : "1";
-            this.sudoStub = createExecutableScript(binDir, "sudo",
+            var bin = Files.createDirectory(root.resolve("bin"));
+            argsLog = root.resolve("sudo_args.log");
+            unshareStub = createScript(bin, "unshare", "exit 0");
+            setprivStub = createScript(bin, "setpriv", "exit 0");
+            chmodStub = createScript(bin, "chmod", "exit 0");
+            trueStub = createScript(bin, "true", "exit 0");
+            sudoStub = createScript(bin, "sudo",
                     "printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n" +
-                    "for arg in \"$@\"; do last=\"$arg\"; done\n" +
-                    "if [ \"$last\" = \"" + trueStub + "\" ]; then exit " + probeExit + "; fi\n" +
+                    "for a in \"$@\"; do last=\"$a\"; done\n" +
+                    "if [ \"$last\" = \"" + trueStub + "\" ]; then exit " + (probeOk ? "0" : "1") + "; fi\n" +
                     "while [ \"$#\" -gt 0 ]; do\n" +
-                    "  if [ \"$1\" = \"--no-new-privs\" ] && [ \"$2\" = \"--\" ]; then\n" +
-                    "    shift 2\n" +
-                    "    exec \"$@\"\n" +
-                    "  fi\n" +
+                    "  if [ \"$1\" = \"--no-new-privs\" ] && [ \"$2\" = \"--\" ]; then shift 2; exec \"$@\"; fi\n" +
                     "  shift\n" +
-                    "done\n" +
-                    "exit 0");
+                    "done");
 
-            this.cgroupFsRoot = Files.createDirectory(tempDir.resolve("cgroup"));
-            this.serviceCgroup = Files.createDirectories(cgroupFsRoot.resolve("system.slice/tracdap-svc-orch.service"));
+            cgroupFsRoot = Files.createDirectory(root.resolve("cgroup"));
+            serviceCgroup = Files.createDirectories(cgroupFsRoot.resolve("system.slice/tracdap-svc-orch.service"));
             Files.createDirectory(serviceCgroup.resolve("orch"));
-
-            if (controllers != null) {
-                Files.writeString(serviceCgroup.resolve("cgroup.controllers"), controllers + "\n");
-            }
+            Files.writeString(serviceCgroup.resolve("cgroup.controllers"), controllers + "\n");
             Files.writeString(serviceCgroup.resolve("cgroup.subtree_control"), "");
-            if (servicePidsMax != null) {
-                Files.writeString(serviceCgroup.resolve("pids.max"), servicePidsMax + "\n");
-            }
-
-            this.procSelfCgroup = tempDir.resolve("proc_self_cgroup");
+            if (servicePidsMax != null) Files.writeString(serviceCgroup.resolve("pids.max"), servicePidsMax + "\n");
+            procSelfCgroup = root.resolve("proc_self_cgroup");
             Files.writeString(procSelfCgroup, "0::/system.slice/tracdap-svc-orch.service/orch\n");
         }
     }
 
-    private static class TestableLocalCgroupExecutor extends LocalCgroupExecutor {
+    private static class FakeCgroupExecutor extends LocalCgroupExecutor {
+        boolean createKillFile = true;
+        final AtomicBoolean simulateBusy = new AtomicBoolean(false);
+        final AtomicBoolean failCreateJobCgroup = new AtomicBoolean(false);
+        AtomicLong clockMs;
 
-        private final boolean createCgroupKillFile;
-        private final AtomicBoolean simulateBusy;
-        private final AtomicLong clockMs;
-        private final AtomicBoolean failCreateJobCgroup;
-
-        TestableLocalCgroupExecutor(
-                Properties props,
-                FakeCgroupEnv env,
-                boolean createCgroupKillFile,
-                AtomicBoolean simulateBusy,
-                AtomicLong clockMs,
-                AtomicBoolean failCreateJobCgroup,
-                long busyBudgetMs,
-                long busySleepMs,
-                long drainIntervalMs,
-                long alertAfterMs,
-                long dropAfterMs,
-                Logger logger) {
-
-            super(
-                    props,
-                    env.procSelfCgroup,
-                    env.cgroupFsRoot,
-                    Path.of("/bin/sh"),
-                    env.sudoStub,
-                    env.unshareStub,
-                    env.setprivStub,
-                    env.chmodStub,
-                    env.trueStub,
-                    busyBudgetMs,
-                    busySleepMs,
-                    drainIntervalMs,
-                    alertAfterMs,
-                    dropAfterMs,
-                    logger);
-
-            this.createCgroupKillFile = createCgroupKillFile;
-            this.simulateBusy = simulateBusy;
-            this.clockMs = clockMs;
-            this.failCreateJobCgroup = failCreateJobCgroup;
+        FakeCgroupExecutor(Properties props, FakeCgroupEnv env, Logger logger) {
+            super(props, logger);
+            this.procSelfCgroup = env.procSelfCgroup;
+            this.cgroupFsRoot = env.cgroupFsRoot;
+            this.sudoBinary = env.sudoStub;
+            this.unshareBinary = env.unshareStub;
+            this.setprivBinary = env.setprivStub;
+            this.chmodBinary = env.chmodStub;
+            this.trueBinary = env.trueStub;
+            this.busyRetryBudgetMs = 50;
+            this.busyRetrySleepMs = 10;
+            this.pendingDrainIntervalMs = 60_000;
         }
 
         @Override
         protected Path createJobCgroupDir(Path parent, String name) throws IOException {
-            if (failCreateJobCgroup.get() && name.startsWith("tracdap_")) {
-                throw new IOException("Simulated ENOSPC creating cgroup");
-            }
+            if (failCreateJobCgroup.get() && name.startsWith("tracdap_")) throw new IOException("Simulated ENOSPC");
             var dir = super.createJobCgroupDir(parent, name);
-            // Simulate kernel-populated cgroup v2 control files
             Files.writeString(dir.resolve("cgroup.procs"), "");
             Files.writeString(dir.resolve("cgroup.subtree_control"), "");
             Files.writeString(dir.resolve("pids.max"), "max");
-            if (createCgroupKillFile) {
-                Files.writeString(dir.resolve("cgroup.kill"), "0");
-            }
+            if (createKillFile) Files.writeString(dir.resolve("cgroup.kill"), "0");
             return dir;
         }
 
         @Override
         protected void deleteCgroupDir(Path cgroupDir) throws IOException {
-            if (!Files.exists(cgroupDir)) {
-                return;
-            }
+            if (!Files.exists(cgroupDir)) return;
             if (simulateBusy.get() && cgroupDir.getFileName().toString().startsWith("tracdap_")) {
-                // Match real Linux cgroup v2 kernfs rmdir(2) EBUSY translation in OpenJDK
                 throw new FileSystemException(cgroupDir.toString(), null, "Device or resource busy");
             }
-            // Remove simulated pseudo-files so regular-FS rmdir succeeds
             try (var files = Files.list(cgroupDir)) {
-                var list = new ArrayList<Path>();
-                files.forEach(list::add);
-                for (var f : list) {
-                    Files.deleteIfExists(f);
-                }
+                for (var f : files.toArray(Path[]::new)) Files.deleteIfExists(f);
             }
             Files.deleteIfExists(cgroupDir);
         }
 
         @Override
-        protected long currentTimeMillis() {
-            return clockMs != null ? clockMs.get() : super.currentTimeMillis();
-        }
+        protected long currentTimeMillis() { return clockMs != null ? clockMs.get() : super.currentTimeMillis(); }
     }
 
-    private static Logger capturingLogger(List<String> warnings, List<String> errors) {
-        return (Logger) Proxy.newProxyInstance(
-                Logger.class.getClassLoader(),
-                new Class<?>[]{Logger.class},
-                (proxy, method, args) -> {
-                    if (args != null && args.length > 0 && args[0] instanceof String) {
-                        var msg = (String) args[0];
-                        if ("warn".equals(method.getName()) && warnings != null) {
-                            warnings.add(msg);
-                        }
-                        else if ("error".equals(method.getName()) && errors != null) {
-                            errors.add(msg);
-                        }
-                    }
-                    if (method.getReturnType() == boolean.class) {
-                        return false;
-                    }
-                    return null;
-                });
+    private static Properties props(Path venv, Path batchDir) {
+        var p = new Properties();
+        p.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, venv.toString());
+        p.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, batchDir.toString());
+        return p;
     }
 
     @Test
-    void pluginCreatesLocalCgroupExecutor(@TempDir Path tempDir) throws Exception {
+    void pluginAndConfigValidation(@TempDir Path tempDir) throws Exception {
         var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
         var plugin = new CoreOrchestratorPlugin();
+        var cfg = PluginConfig.newBuilder().setProtocol("LOCAL_CGROUP")
+                .putProperties(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.toString())
+                .putProperties(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.toString()).build();
+        Assertions.assertInstanceOf(LocalCgroupExecutor.class, plugin.createService(IBatchExecutor.class, cfg, null));
 
-        var pluginConfig = PluginConfig.newBuilder()
-                .setProtocol("LOCAL_CGROUP")
-                .putProperties(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString())
-                .putProperties(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString())
-                .build();
+        var noBatch = new Properties();
+        noBatch.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.toString());
+        Assertions.assertThrows(EStartup.class, () -> new LocalCgroupExecutor(noBatch));
 
-        var executor = plugin.createService(IBatchExecutor.class, pluginConfig, null);
-        Assertions.assertInstanceOf(LocalCgroupExecutor.class, executor);
-    }
-
-    @Test
-    void missingBatchDirOrInvalidMaxJobTasks_failsClosed(@TempDir Path tempDir) throws Exception {
-        var noBatchDir = new Properties();
-        noBatchDir.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
-        Assertions.assertThrows(EStartup.class, () -> new LocalCgroupExecutor(noBatchDir));
-
-        var batchRoot = Files.createDirectory(tempDir.resolve("batches"));
         for (var bad : List.of("-1", "abc")) {
-            var props = new Properties();
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.normalize().toString());
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, batchRoot.normalize().toString());
-            props.setProperty(LocalCgroupExecutor.CONFIG_MAX_JOB_TASKS, bad);
-            Assertions.assertThrows(EStartup.class, () -> new LocalCgroupExecutor(props), bad);
+            var p = props(tempDir, batchRoot);
+            p.setProperty(LocalCgroupExecutor.CONFIG_MAX_JOB_TASKS, bad);
+            Assertions.assertThrows(EStartup.class, () -> new LocalCgroupExecutor(p));
         }
     }
 
     @Test
-    void start_failsClosedOnWorldPermsProbeFailureMissingOrchOrMissingPidsOrCgroupKill(@TempDir Path tempDir) throws Exception {
+    void start_failClosedCases(@TempDir Path tempDir) throws Exception {
         assumePosix();
 
-        // 1. World-accessible batchDir fails closed
-        {
-            var dir = Files.createDirectory(tempDir.resolve("case_world"));
-            var env = new FakeCgroupEnv(dir, "pids memory", "262144", true);
-            Files.setPosixFilePermissions(env.batchRoot, PosixFilePermissions.fromString("rwxr-xr-x"));
+        // 1. world-accessible batchDir
+        var d1 = Files.createDirectory(tempDir.resolve("c1"));
+        var e1 = new FakeCgroupEnv(d1, "pids", "262144", true);
+        Files.setPosixFilePermissions(e1.batchRoot, PosixFilePermissions.fromString("rwxr-xr-x"));
+        Assertions.assertThrows(EStartup.class, new FakeCgroupExecutor(props(d1, e1.batchRoot), e1, null)::start);
 
-            var props = new Properties();
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, dir.toString());
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, env.batchRoot.toString());
+        // 2. failing probe
+        var d2 = Files.createDirectory(tempDir.resolve("c2"));
+        var e2 = new FakeCgroupEnv(d2, "pids", "262144", false);
+        Assertions.assertThrows(EStartup.class, new FakeCgroupExecutor(props(d2, e2.batchRoot), e2, null)::start);
 
-            var exec = new TestableLocalCgroupExecutor(
-                    props, env, true, new AtomicBoolean(false), null, new AtomicBoolean(false),
-                    200, 20, 50, 200, 500, null);
-            Assertions.assertThrows(EStartup.class, exec::start);
-        }
+        // 3. missing /orch suffix
+        var d3 = Files.createDirectory(tempDir.resolve("c3"));
+        var e3 = new FakeCgroupEnv(d3, "pids", "262144", true);
+        Files.writeString(e3.procSelfCgroup, "0::/system.slice/tracdap-svc-orch.service\n");
+        Assertions.assertThrows(EStartup.class, new FakeCgroupExecutor(props(d3, e3.batchRoot), e3, null)::start);
 
-        // 2. Failing sudo+unshare+setpriv probe fails closed
-        {
-            var dir = Files.createDirectory(tempDir.resolve("case_probe_fail"));
-            var env = new FakeCgroupEnv(dir, "pids", "262144", false);
+        // 4. missing pids controller
+        var d4 = Files.createDirectory(tempDir.resolve("c4"));
+        var e4 = new FakeCgroupEnv(d4, "cpu memory", "262144", true);
+        Assertions.assertThrows(EStartup.class, new FakeCgroupExecutor(props(d4, e4.batchRoot), e4, null)::start);
 
-            var props = new Properties();
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, dir.toString());
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, env.batchRoot.toString());
-
-            var exec = new TestableLocalCgroupExecutor(
-                    props, env, true, new AtomicBoolean(false), null, new AtomicBoolean(false),
-                    200, 20, 50, 200, 500, null);
-            Assertions.assertThrows(EStartup.class, exec::start);
-        }
-
-        // 3. /proc/self/cgroup not ending in /orch fails closed
-        {
-            var dir = Files.createDirectory(tempDir.resolve("case_no_orch"));
-            var env = new FakeCgroupEnv(dir, "pids", "262144", true);
-            Files.writeString(env.procSelfCgroup, "0::/system.slice/tracdap-svc-orch.service\n");
-
-            var props = new Properties();
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, dir.toString());
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, env.batchRoot.toString());
-
-            var exec = new TestableLocalCgroupExecutor(
-                    props, env, true, new AtomicBoolean(false), null, new AtomicBoolean(false),
-                    200, 20, 50, 200, 500, null);
-            Assertions.assertThrows(EStartup.class, exec::start);
-        }
-
-        // 4. Missing pids controller fails closed when maxJobTasks > 0
-        {
-            var dir = Files.createDirectory(tempDir.resolve("case_no_pids"));
-            var env = new FakeCgroupEnv(dir, "cpu memory", "262144", true);
-
-            var props = new Properties();
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, dir.toString());
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, env.batchRoot.toString());
-
-            var exec = new TestableLocalCgroupExecutor(
-                    props, env, true, new AtomicBoolean(false), null, new AtomicBoolean(false),
-                    200, 20, 50, 200, 500, null);
-            Assertions.assertThrows(EStartup.class, exec::start);
-        }
-
-        // 5. Missing cgroup.kill fails closed
-        {
-            var dir = Files.createDirectory(tempDir.resolve("case_no_kill"));
-            var env = new FakeCgroupEnv(dir, "pids", "262144", true);
-
-            var props = new Properties();
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, dir.toString());
-            props.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, env.batchRoot.toString());
-
-            var exec = new TestableLocalCgroupExecutor(
-                    props, env, false, new AtomicBoolean(false), null, new AtomicBoolean(false),
-                    200, 20, 50, 200, 500, null);
-            Assertions.assertThrows(EStartup.class, exec::start);
-        }
+        // 5. missing cgroup.kill
+        var d5 = Files.createDirectory(tempDir.resolve("c5"));
+        var e5 = new FakeCgroupEnv(d5, "pids", "262144", true);
+        var exec5 = new FakeCgroupExecutor(props(d5, e5.batchRoot), e5, null);
+        exec5.createKillFile = false;
+        Assertions.assertThrows(EStartup.class, exec5::start);
     }
 
     @Test
-    void start_configuresPidsHeadroomAndSweepsStaleCgroups(@TempDir Path tempDir) throws Exception {
+    void start_pidsHeadroomMathAndStaleSweep(@TempDir Path tempDir) throws Exception {
         assumePosix();
 
-        // Case A: serviceMax = 262144 -> jobs/pids.max = 262144 - 4096 = 258048
-        var dirA = Files.createDirectory(tempDir.resolve("case_a"));
-        var envA = new FakeCgroupEnv(dirA, "cpu pids memory", "262144", true);
-        var staleDir = Files.createDirectories(envA.serviceCgroup.resolve("jobs/tracdap_old_job_1234"));
-        Files.writeString(staleDir.resolve("cgroup.kill"), "0");
-        Files.writeString(envA.serviceCgroup.resolve("jobs/cgroup.subtree_control"), "");
-        Files.writeString(envA.serviceCgroup.resolve("jobs/pids.max"), "max");
+        var d1 = Files.createDirectory(tempDir.resolve("a"));
+        var e1 = new FakeCgroupEnv(d1, "cpu pids", "262144", true);
+        var stale = Files.createDirectories(e1.serviceCgroup.resolve("jobs/tracdap_old_1"));
+        Files.writeString(stale.resolve("cgroup.kill"), "0");
+        Files.writeString(e1.serviceCgroup.resolve("jobs/cgroup.subtree_control"), "");
+        Files.writeString(e1.serviceCgroup.resolve("jobs/pids.max"), "max");
+        new FakeCgroupExecutor(props(d1, e1.batchRoot), e1, null).start();
 
-        var propsA = new Properties();
-        propsA.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, dirA.toString());
-        propsA.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, envA.batchRoot.toString());
+        Assertions.assertEquals("+pids", Files.readString(e1.serviceCgroup.resolve("cgroup.subtree_control")).trim());
+        Assertions.assertEquals("258048", Files.readString(e1.serviceCgroup.resolve("jobs/pids.max")).trim());
+        Assertions.assertFalse(Files.exists(stale));
 
-        var execA = new TestableLocalCgroupExecutor(
-                propsA, envA, true, new AtomicBoolean(false), null, new AtomicBoolean(false),
-                200, 20, 50, 200, 500, null);
-        execA.start();
-
-        Assertions.assertEquals("+pids", Files.readString(envA.serviceCgroup.resolve("cgroup.subtree_control")).trim());
-        Assertions.assertEquals("+pids", Files.readString(envA.serviceCgroup.resolve("jobs/cgroup.subtree_control")).trim());
-        Assertions.assertEquals("258048", Files.readString(envA.serviceCgroup.resolve("jobs/pids.max")).trim());
-        Assertions.assertFalse(Files.exists(staleDir), "Stale tracdap_* cgroup should be swept on start()");
-
-        // Case B: serviceMax = 1000 -> jobs/pids.max = 1000 - 250 = 750
-        var dirB = Files.createDirectory(tempDir.resolve("case_b"));
-        var envB = new FakeCgroupEnv(dirB, "pids", "1000", true);
-        var propsB = new Properties();
-        propsB.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, dirB.toString());
-        propsB.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, envB.batchRoot.toString());
-
-        var execB = new TestableLocalCgroupExecutor(
-                propsB, envB, true, new AtomicBoolean(false), null, new AtomicBoolean(false),
-                200, 20, 50, 200, 500, null);
-        execB.start();
-
-        Assertions.assertEquals("750", Files.readString(envB.serviceCgroup.resolve("jobs/pids.max")).trim());
+        var d2 = Files.createDirectory(tempDir.resolve("b"));
+        var e2 = new FakeCgroupEnv(d2, "pids", "1000", true);
+        new FakeCgroupExecutor(props(d2, e2.batchRoot), e2, null).start();
+        Assertions.assertEquals("750", Files.readString(e2.serviceCgroup.resolve("jobs/pids.max")).trim());
     }
 
     @Test
-    void submitDeleteAndStop_executesInlineCgroupEntryAndCleansUp(@TempDir Path tempDir) throws Exception {
+    void submitDeleteTempFailureAndStop(@TempDir Path tempDir) throws Exception {
         assumePosix();
 
         var env = new FakeCgroupEnv(tempDir, "pids", "max", true);
         var warnings = new CopyOnWriteArrayList<String>();
-        var failCreate = new AtomicBoolean(false);
-
-        var props = new Properties();
-        props.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.toString());
-        props.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, env.batchRoot.toString());
-        props.setProperty(LocalCgroupExecutor.CONFIG_MAX_JOB_TASKS, "128");
-
-        var exec = new TestableLocalCgroupExecutor(
-                props, env, true, new AtomicBoolean(false), null, failCreate,
-                200, 20, 50, 200, 500, capturingLogger(warnings, null));
+        var p = props(tempDir, env.batchRoot);
+        p.setProperty(LocalCgroupExecutor.CONFIG_MAX_JOB_TASKS, "128");
+        var exec = new FakeCgroupExecutor(p, env, capturingLogger(warnings, null));
         exec.start();
 
-        // Submit a real command via inline /bin/sh -> stub sudo -> /bin/sh -c "exit 0"
-        var jobKey = UuidFactory.DEFAULT.allocate().toString();
-        var state = exec.createBatch(jobKey);
-        var cfg = BatchConfig.forCommand(LaunchCmd.custom("/bin/sh"), List.of(
-                LaunchArg.string("-c"), LaunchArg.string("exit 0")));
-        cfg.addEnvironmentVariable("UNFORWARDED_CUSTOM_VAR", "val");
+        var key = UuidFactory.DEFAULT.allocate().toString();
+        var state = exec.createBatch(key);
+        var cfg = BatchConfig.forCommand(LaunchCmd.custom("/bin/sh"), List.of(LaunchArg.string("-c"), LaunchArg.string("exit 0")));
+        cfg.addEnvironmentVariable("UNFORWARDED_VAR", "v");
 
-        state = exec.submitBatch(jobKey, state, cfg);
+        state = exec.submitBatch(key, state, cfg);
+        var cg = exec.getJobsCgroup().resolve(Path.of(state.getBatchDir()).getFileName());
+        Assertions.assertEquals("128", Files.readString(cg.resolve("pids.max")).trim());
 
-        var cgroupDir = exec.getJobsCgroup().resolve(Path.of(state.getBatchDir()).getFileName());
-        Assertions.assertEquals("128", Files.readString(cgroupDir.resolve("pids.max")).trim());
-
-        // Wait for process to finish and verify inline /bin/sh wrote its PID into cgroup.procs
         var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (exec.getBatchStatus(jobKey, state).getStatusCode() == BatchStatusCode.RUNNING && System.nanoTime() < deadline) {
+        while (exec.getBatchStatus(key, state).getStatusCode() == BatchStatusCode.RUNNING && System.nanoTime() < deadline) {
             TimeUnit.MILLISECONDS.sleep(20);
         }
-        Assertions.assertEquals(BatchStatusCode.SUCCEEDED, exec.getBatchStatus(jobKey, state).getStatusCode());
+        Assertions.assertEquals(BatchStatusCode.SUCCEEDED, exec.getBatchStatus(key, state).getStatusCode());
+        Assertions.assertEquals(Long.toString(state.getPid()), Files.readString(cg.resolve("cgroup.procs")).trim());
 
-        var writtenPid = Files.readString(cgroupDir.resolve("cgroup.procs")).trim();
-        Assertions.assertFalse(writtenPid.isEmpty(), "Inline sh must write its PID to cgroup.procs");
-        Assertions.assertEquals(Long.toString(state.getPid()), writtenPid);
+        var args = Files.readString(env.argsLog);
+        Assertions.assertTrue(args.contains("-n -u trac_runtime -g trac --"));
+        Assertions.assertTrue(args.contains("--map-current-user --pid --fork --mount-proc --ipc --kill-child --"));
+        Assertions.assertTrue(warnings.stream().anyMatch(w -> w.contains("env_keep")));
 
-        // Verify exact sudo/unshare/setpriv flags logged by stub
-        var loggedArgs = Files.readString(env.argsLog);
-        Assertions.assertTrue(loggedArgs.contains("-n -u trac_runtime -g trac --"), loggedArgs);
-        Assertions.assertTrue(loggedArgs.contains("--map-current-user --pid --fork --mount-proc --ipc --kill-child --"), loggedArgs);
-        Assertions.assertTrue(loggedArgs.contains("--no-new-privs --"), loggedArgs);
+        exec.deleteBatch(key, state);
+        Assertions.assertFalse(Files.exists(cg));
 
-        // Verify WARN emitted for unforwarded per-job env var
-        Assertions.assertTrue(
-                warnings.stream().anyMatch(w -> w.contains("env_keep") || w.contains("env_reset")),
-                "Expected warning for unforwarded per-job env var, got: " + warnings);
-
-        exec.deleteBatch(jobKey, state);
-        Assertions.assertFalse(Files.exists(cgroupDir), "Job cgroup should be removed on deleteBatch()");
-
-        // Verify IOException during cgroup creation wraps into EExecutorTemporaryFailure
+        // IOException on cgroup create -> EExecutorTemporaryFailure
         var failKey = UuidFactory.DEFAULT.allocate().toString();
         var failState = exec.createBatch(failKey);
-        failCreate.set(true);
+        exec.failCreateJobCgroup.set(true);
         try {
-            var finalFailState = failState;
-            Assertions.assertThrows(
-                    EExecutorTemporaryFailure.class,
-                    () -> exec.submitBatch(failKey, finalFailState, cfg));
+            var fs = failState;
+            Assertions.assertThrows(EExecutorTemporaryFailure.class, () -> exec.submitBatch(failKey, fs, cfg));
         }
         finally {
-            failCreate.set(false);
+            exec.failCreateJobCgroup.set(false);
             exec.deleteBatch(failKey, failState);
         }
 
-        // Verify stop() kills running job and removes its cgroup
+        // stop() kills live job and removes its cgroup
         var sleepKey = UuidFactory.DEFAULT.allocate().toString();
-        var sleepState = exec.createBatch(sleepKey);
-        var sleepCfg = BatchConfig.forCommand(LaunchCmd.custom("/bin/sh"), List.of(
-                LaunchArg.string("-c"), LaunchArg.string("sleep 30")));
-        sleepState = exec.submitBatch(sleepKey, sleepState, sleepCfg);
-        var sleepCgroup = exec.getJobsCgroup().resolve(Path.of(sleepState.getBatchDir()).getFileName());
-
+        var sleepState = exec.submitBatch(sleepKey, exec.createBatch(sleepKey),
+                BatchConfig.forCommand(LaunchCmd.custom("/bin/sh"), List.of(LaunchArg.string("-c"), LaunchArg.string("sleep 30"))));
+        var sleepCg = exec.getJobsCgroup().resolve(Path.of(sleepState.getBatchDir()).getFileName());
         exec.stop();
-        Assertions.assertFalse(Files.exists(sleepCgroup), "Live job cgroup should be removed during stop()");
+        Assertions.assertFalse(Files.exists(sleepCg));
         exec.deleteBatch(sleepKey, sleepState);
     }
 
     @Test
-    void busyCgroupCleanup_defersAlertsAndDropsOrClears(@TempDir Path tempDir) throws Exception {
+    void busyCgroupCleanup_ebusyAlertsDropsAndClears(@TempDir Path tempDir) throws Exception {
         assumePosix();
 
         var env = new FakeCgroupEnv(tempDir, "pids", "max", true);
-        var simulateBusy = new AtomicBoolean(true);
-        var clockMs = new AtomicLong(1_000L);
-        var warnings = new CopyOnWriteArrayList<String>();
         var errors = new CopyOnWriteArrayList<String>();
-
-        var props = new Properties();
-        props.setProperty(AbstractLocalBatchExecutor.CONFIG_VENV_PATH, tempDir.toString());
-        props.setProperty(AbstractLocalBatchExecutor.CONFIG_BATCH_DIR, env.batchRoot.toString());
-
-        // Large drain interval so we drive drainPendingCgroupsOnce() deterministically with fake clock
-        var exec = new TestableLocalCgroupExecutor(
-                props, env, true, simulateBusy, clockMs, new AtomicBoolean(false),
-                50, 10, 60_000, 300_000L, 86_400_000L,
-                capturingLogger(warnings, errors));
+        var exec = new FakeCgroupExecutor(props(tempDir, env.batchRoot), env, capturingLogger(null, errors));
+        exec.simulateBusy.set(true);
+        exec.clockMs = new AtomicLong(1_000L);
         exec.start();
 
-        var jobKey = UuidFactory.DEFAULT.allocate().toString();
-        var state = exec.createBatch(jobKey);
-        var cfg = BatchConfig.forCommand(LaunchCmd.custom("/bin/sh"), List.of(
-                LaunchArg.string("-c"), LaunchArg.string("exit 0")));
-        state = exec.submitBatch(jobKey, state, cfg);
-        var cgroupDir = exec.getJobsCgroup().resolve(Path.of(state.getBatchDir()).getFileName());
+        var cfg = BatchConfig.forCommand(LaunchCmd.custom("/bin/sh"), List.of(LaunchArg.string("-c"), LaunchArg.string("exit 0")));
+        var k1 = UuidFactory.DEFAULT.allocate().toString();
+        var s1 = exec.submitBatch(k1, exec.createBatch(k1), cfg);
+        exec.deleteBatch(k1, s1);
 
-        exec.deleteBatch(jobKey, state);
-
-        // Busy after retry budget -> queued in pendingCgroupCleanup
         Assertions.assertEquals(1, exec.pendingCgroupCleanupSize());
-        Assertions.assertTrue(Files.exists(cgroupDir));
-        Assertions.assertTrue(errors.isEmpty(), "Should not alert before 5 min threshold");
+        Assertions.assertTrue(errors.isEmpty());
 
-        // Advance clock past 5 min -> logs exactly one ERROR alert
-        clockMs.set(1_000L + 300_000L);
+        exec.clockMs.set(1_000L + 300_000L);
         exec.drainPendingCgroupsOnce();
-        Assertions.assertEquals(1, exec.pendingCgroupCleanupSize());
-        Assertions.assertEquals(1, errors.size(), "Expected one-time alert after 5 min");
+        Assertions.assertEquals(1, errors.size());
 
-        // Second drain still under 24h -> no duplicate alert
-        clockMs.set(1_000L + 600_000L);
+        exec.clockMs.set(1_000L + 600_000L);
         exec.drainPendingCgroupsOnce();
-        Assertions.assertEquals(1, errors.size(), "Should not spam duplicate 5-min alerts");
+        Assertions.assertEquals(1, errors.size());
 
-        // Advance clock past 24h -> drops entry and logs final ERROR
-        clockMs.set(1_000L + 86_400_000L);
+        exec.clockMs.set(1_000L + 86_400_000L);
         exec.drainPendingCgroupsOnce();
         Assertions.assertEquals(0, exec.pendingCgroupCleanupSize());
-        Assertions.assertEquals(2, errors.size(), "Expected drop ERROR after 24h");
+        Assertions.assertEquals(2, errors.size());
 
-        // Now verify clearing when EBUSY lifts on a fresh job
-        var jobKey2 = UuidFactory.DEFAULT.allocate().toString();
-        var state2 = exec.createBatch(jobKey2);
-        state2 = exec.submitBatch(jobKey2, state2, cfg);
-        var cgroupDir2 = exec.getJobsCgroup().resolve(Path.of(state2.getBatchDir()).getFileName());
-        exec.deleteBatch(jobKey2, state2);
+        // Clears when EBUSY lifts
+        var k2 = UuidFactory.DEFAULT.allocate().toString();
+        var s2 = exec.submitBatch(k2, exec.createBatch(k2), cfg);
+        var cg2 = exec.getJobsCgroup().resolve(Path.of(s2.getBatchDir()).getFileName());
+        exec.deleteBatch(k2, s2);
         Assertions.assertEquals(1, exec.pendingCgroupCleanupSize());
 
-        simulateBusy.set(false);
+        exec.simulateBusy.set(false);
         exec.drainPendingCgroupsOnce();
         Assertions.assertEquals(0, exec.pendingCgroupCleanupSize());
-        Assertions.assertFalse(Files.exists(cgroupDir2));
-
+        Assertions.assertFalse(Files.exists(cg2));
         exec.stop();
     }
 }

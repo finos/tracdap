@@ -24,7 +24,6 @@ import org.finos.tracdap.common.exec.BatchConfig;
 import org.slf4j.Logger;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -38,12 +37,6 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
 
     protected static final String RUNTIME_USER = "trac_runtime";
     protected static final String RUNTIME_GROUP = "trac";
-
-    protected static final Path DEFAULT_SUDO_BINARY = Path.of("/usr/bin/sudo");
-    protected static final Path DEFAULT_SETPRIV_BINARY = Path.of("/usr/bin/setpriv");
-    protected static final Path DEFAULT_CHMOD_BINARY = Path.of("/usr/bin/chmod");
-    protected static final Path DEFAULT_TRUE_BINARY = Path.of("/usr/bin/true");
-
     protected static final long PROBE_TIMEOUT_SECONDS = 10L;
     protected static final long CHMOD_TIMEOUT_SECONDS = 30L;
 
@@ -54,35 +47,28 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
             "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
             "http_proxy", "https_proxy", "no_proxy");
 
-    private static final int MAX_PROBE_OUTPUT_BYTES = 4096;
+    Path sudoBinary = Path.of("/usr/bin/sudo");
+    Path setprivBinary = Path.of("/usr/bin/setpriv");
+    Path chmodBinary = Path.of("/usr/bin/chmod");
+    Path trueBinary = Path.of("/usr/bin/true");
 
-    protected final Path sudoBinary;
-    protected final Path setprivBinary;
-    protected final Path chmodBinary;
-    protected final Path trueBinary;
-
-    protected AbstractSudoBatchExecutor(
-            Properties properties,
-            Path sudoBinary,
-            Path setprivBinary,
-            Path chmodBinary,
-            Path trueBinary,
-            Logger logger) {
-
+    protected AbstractSudoBatchExecutor(Properties properties, Logger logger) {
         super(properties, System.getProperty(PROCESS_USERNAME_PROPERTY), logger);
-
         if (batchRootDir == null) {
-            var err = String.format(
-                    "%s requires config property [%s]",
-                    getClass().getSimpleName(), CONFIG_BATCH_DIR);
-            log.error(err);
-            throw new EStartup(err);
+            throw failStartup("%s requires config property [%s]", getClass().getSimpleName(), CONFIG_BATCH_DIR);
         }
+    }
 
-        this.sudoBinary = sudoBinary;
-        this.setprivBinary = setprivBinary;
-        this.chmodBinary = chmodBinary;
-        this.trueBinary = trueBinary;
+    protected EStartup failStartup(String fmt, Object... args) {
+        var err = String.format(fmt, args);
+        log.error(err);
+        return new EStartup(err);
+    }
+
+    protected EStartup failStartup(Throwable cause, String fmt, Object... args) {
+        var err = String.format(fmt, args);
+        log.error(err, cause);
+        return new EStartup(err, cause);
     }
 
     @Override
@@ -93,89 +79,60 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
     @Override
     protected void configureEnvironment(ProcessBuilder pb, BatchConfig batchConfig) {
         super.configureEnvironment(pb, batchConfig);
-
-        var jobEnv = batchConfig.getEnvironment();
-        if (jobEnv != null && !jobEnv.isEmpty()) {
-            var unforwarded = jobEnv.keySet().stream()
-                    .filter(k -> !SUDO_ENV_KEEP.contains(k))
-                    .sorted()
-                    .collect(Collectors.toList());
-
-            if (!unforwarded.isEmpty()) {
-                log.warn(
-                        "Per-job environment variables {} are not in sudo env_keep and will be stripped by sudo env_reset",
-                        unforwarded);
-            }
+        var unforwarded = batchConfig.getEnvironment().keySet().stream()
+                .filter(k -> !SUDO_ENV_KEEP.contains(k))
+                .sorted()
+                .collect(Collectors.toList());
+        if (!unforwarded.isEmpty()) {
+            log.warn("Per-job env vars {} are outside sudo env_keep and will be stripped by sudo env_reset", unforwarded);
         }
     }
 
     @Override
     protected void onDeleteBatchDirFailed(String jobKey, Path batchDir, IOException error) {
-
-        var normalizedBatchDir = batchDir.toAbsolutePath().normalize();
-
-        if (!normalizedBatchDir.startsWith(batchRootDir) || normalizedBatchDir.equals(batchRootDir)) {
-            log.error("Refusing chmod fallback for sandbox directory [{}] outside batchRootDir [{}] (job [{}])",
-                    normalizedBatchDir, batchRootDir, jobKey);
+        var normalized = batchDir.toAbsolutePath().normalize();
+        if (!normalized.startsWith(batchRootDir) || normalized.equals(batchRootDir)) {
+            log.error("Refusing chmod fallback outside batchRootDir [{}]: [{}]", batchRootDir, normalized);
             return;
         }
-
-        var scratchDir = normalizedBatchDir.resolve("scratch").normalize();
-
-        if (!scratchDir.startsWith(normalizedBatchDir) || scratchDir.equals(normalizedBatchDir)) {
-            log.error("Refusing chmod fallback: invalid scratch path [{}] (job [{}])", scratchDir, jobKey);
+        var scratchDir = normalized.resolve("scratch").normalize();
+        if (!scratchDir.startsWith(normalized) || !Files.exists(scratchDir, LinkOption.NOFOLLOW_LINKS)) {
+            log.warn("Failed to clean sandbox [{}] for job [{}]: {}", normalized, jobKey, error.getMessage(), error);
             return;
         }
-
-        if (!Files.exists(scratchDir, LinkOption.NOFOLLOW_LINKS)) {
-            log.warn("Failed to clean up sandbox directory [{}] for job [{}] (no scratch dir for chmod fallback): {}",
-                    normalizedBatchDir, jobKey, error.getMessage(), error);
-            return;
-        }
-
         try {
             var attrs = Files.readAttributes(scratchDir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
-                log.warn("Refusing chmod fallback on non-directory scratch path [{}] for job [{}]", scratchDir, jobKey);
+                log.warn("Refusing chmod fallback on non-directory scratch [{}] for job [{}]", scratchDir, jobKey);
                 return;
             }
         }
-        catch (IOException attrError) {
-            log.warn("Failed to inspect scratch directory [{}] for job [{}]: {}",
-                    scratchDir, jobKey, attrError.getMessage(), attrError);
+        catch (IOException e) {
+            log.warn("Failed to inspect scratch [{}] for job [{}]: {}", scratchDir, jobKey, e.getMessage());
             return;
         }
 
-        log.info("Retrying sandbox cleanup for job [{}] after repairing scratch permissions in [{}]", jobKey, scratchDir);
-
-        setPosixPermissionsQuietly(normalizedBatchDir, PERM_0750);
-
+        setPosixPermissionsQuietly(normalized, PERM_0750);
         try {
             runChmodFallback(jobKey, scratchDir);
         }
         finally {
-            setPosixPermissionsQuietly(normalizedBatchDir, PERM_0700);
+            setPosixPermissionsQuietly(normalized, PERM_0700);
         }
 
         try {
-            MoreFiles.deleteRecursively(normalizedBatchDir, RecursiveDeleteOption.ALLOW_INSECURE);
+            MoreFiles.deleteRecursively(normalized, RecursiveDeleteOption.ALLOW_INSECURE);
         }
         catch (IOException retryError) {
-            log.warn("Failed to clean up sandbox directory [{}] for job [{}] after chmod fallback: {}",
-                    normalizedBatchDir, jobKey, retryError.getMessage(), retryError);
+            log.warn("Failed to clean sandbox [{}] for job [{}] after chmod fallback: {}",
+                    normalized, jobKey, retryError.getMessage(), retryError);
         }
     }
 
     private void runChmodFallback(String jobKey, Path scratchDir) {
-
-        var cmd = List.of(
-                sudoBinary.toString(),
-                "-n", "-u", RUNTIME_USER, "-g", RUNTIME_GROUP, "--",
-                chmodBinary.toString(),
-                "-fR", "ug+rwx,a-t", "--",
-                scratchDir.toString());
-
-        var pb = new ProcessBuilder(cmd);
+        var pb = new ProcessBuilder(List.of(
+                sudoBinary.toString(), "-n", "-u", RUNTIME_USER, "-g", RUNTIME_GROUP, "--",
+                chmodBinary.toString(), "-fR", "ug+rwx,a-t", "--", scratchDir.toString()));
         pb.redirectInput(ProcessBuilder.Redirect.from(NULL_FILE));
         pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
         pb.redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -183,36 +140,28 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
         Process proc = null;
         try {
             proc = pb.start();
-            // Ignore exit code: scratch itself is owned by trac_platform, so chmod exits 1
-            // even after successfully repairing all trac_runtime-owned descendants.
+            // Ignore exit code: scratch itself is owned by trac_platform, so chmod exits 1 even after fixing descendants.
             if (!proc.waitFor(CHMOD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                log.warn("chmod fallback timed out after {}s for job [{}], terminating", CHMOD_TIMEOUT_SECONDS, jobKey);
+                log.warn("chmod fallback timed out after {}s for job [{}]", CHMOD_TIMEOUT_SECONDS, jobKey);
                 proc.destroyForcibly();
                 proc.waitFor(2, TimeUnit.SECONDS);
             }
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            if (proc != null) {
-                proc.destroyForcibly();
-            }
-            log.warn("Interrupted during chmod fallback for job [{}]", jobKey);
+            if (proc != null) proc.destroyForcibly();
         }
         catch (IOException e) {
             log.warn("Failed to invoke chmod fallback for job [{}]: {}", jobKey, e.getMessage());
         }
         finally {
-            if (proc != null) {
-                closeProcessStreams(proc);
-            }
+            if (proc != null) closeProcessStreams(proc);
         }
     }
 
     protected void verifyExecutableBinary(Path binary, String description) {
-        if (binary == null || !Files.exists(binary) || !Files.isRegularFile(binary) || !Files.isExecutable(binary)) {
-            var err = String.format("Required %s binary is missing or not executable: [%s]", description, binary);
-            log.error(err);
-            throw new EStartup(err);
+        if (binary == null || !Files.isRegularFile(binary) || !Files.isExecutable(binary)) {
+            throw failStartup("Required %s binary is missing or not executable: [%s]", description, binary);
         }
     }
 
@@ -224,35 +173,25 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
     }
 
     protected void runStartupProbe(List<String> command, String description) {
-
         Path outputFile = null;
         Process proc = null;
-
         try {
             outputFile = Files.createTempFile("trac-probe-", ".out");
-
             var pb = new ProcessBuilder(command);
             pb.redirectInput(ProcessBuilder.Redirect.from(NULL_FILE));
             pb.redirectErrorStream(true);
             pb.redirectOutput(outputFile.toFile());
 
             proc = pb.start();
-
             if (!proc.waitFor(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 proc.destroyForcibly();
                 proc.waitFor(1, TimeUnit.SECONDS);
-                var err = String.format("%s startup probe timed out after %ds", description, PROBE_TIMEOUT_SECONDS);
-                log.error(err);
-                throw new EStartup(err);
+                throw failStartup("%s startup probe timed out after %ds", description, PROBE_TIMEOUT_SECONDS);
             }
-
             if (proc.exitValue() != 0) {
-                var output = readBoundedFile(outputFile);
-                var err = String.format(
-                        "%s startup probe failed (exit code %d): %s",
-                        description, proc.exitValue(), output.isBlank() ? "(no output)" : output.trim());
-                log.error(err);
-                throw new EStartup(err);
+                var out = readBoundedOutput(outputFile);
+                throw failStartup("%s startup probe failed (exit %d): %s",
+                        description, proc.exitValue(), out.isBlank() ? "(no output)" : out.trim());
             }
         }
         catch (EStartup e) {
@@ -260,45 +199,24 @@ abstract class AbstractSudoBatchExecutor extends AbstractLocalBatchExecutor {
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            if (proc != null) {
-                proc.destroyForcibly();
-            }
-            var err = String.format("%s startup probe interrupted", description);
-            log.error(err, e);
-            throw new EStartup(err, e);
+            if (proc != null) proc.destroyForcibly();
+            throw failStartup(e, "%s startup probe interrupted", description);
         }
         catch (IOException e) {
-            var err = String.format("%s startup probe failed to execute: %s", description, e.getMessage());
-            log.error(err, e);
-            throw new EStartup(err, e);
+            throw failStartup(e, "%s startup probe failed to execute: %s", description, e.getMessage());
         }
         finally {
-            if (proc != null) {
-                closeProcessStreams(proc);
-            }
+            if (proc != null) closeProcessStreams(proc);
             if (outputFile != null) {
-                try {
-                    Files.deleteIfExists(outputFile);
-                }
-                catch (IOException ignored) {
-                    // Best-effort temp file cleanup
-                }
+                try { Files.deleteIfExists(outputFile); } catch (IOException ignored) {}
             }
         }
     }
 
-    private String readBoundedFile(Path file) {
-        try (InputStream stream = Files.newInputStream(file)) {
-            var buffer = new byte[MAX_PROBE_OUTPUT_BYTES];
-            var total = 0;
-            while (total < buffer.length) {
-                var n = stream.read(buffer, total, buffer.length - total);
-                if (n < 0) {
-                    break;
-                }
-                total += n;
-            }
-            return new String(buffer, 0, total, StandardCharsets.UTF_8);
+    private String readBoundedOutput(Path file) {
+        try (var stream = Files.newInputStream(file)) {
+            var buf = stream.readNBytes(4096);
+            return new String(buf, StandardCharsets.UTF_8);
         }
         catch (IOException e) {
             return "";
