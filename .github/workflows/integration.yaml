@@ -179,7 +179,11 @@ jobs:
 
   local-isolation:
 
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 because newer ubuntu-latest switched to sudo-rs (Rust),
+    # which rejects !requiretty / !pam_session / !pam_setcred. Production AlmaLinux 10
+    # ships classic C sudo 1.9.15, which ubuntu-24.04 (sudo 1.9.15p5) matches so CI
+    # validates the exact production sudoers configuration.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
